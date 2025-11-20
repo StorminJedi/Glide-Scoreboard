@@ -1,0 +1,18 @@
+name: glidescoreboard
+version: '1.0'
+main: me.storminjedi.glidescoreboard.Glidescoreboard
+api-version: '1.21'
+
+commands:
+  glidescoreboard:
+    description: Manage GlideScoreboard worlds and configuration
+    usage: /<command> <add|remove|reload|stoprace> [worldname|player]
+    permission: glidescoreboard.admin
+
+permissions:
+  glidescoreboard.admin:
+    description: Allows management of GlideScoreboard worlds and configuration
+    default: op
+  glidescoreboard.showghostdata:
+    description: Allows players to see ghost data particles
+    default: op

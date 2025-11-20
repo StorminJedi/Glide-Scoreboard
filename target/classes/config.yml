@@ -1,0 +1,22 @@
+worlds:
+  - world
+  - world_nether
+  - world_the_end
+
+lobby:
+  - test
+
+# Stop recording time after this many seconds. This stops players from constantly filling up memory with a race time. Default is 900, best not exceed 998 seconds
+stop_timer: 900
+
+# Similar to above, but after how many seconds to stop recording ghost data. This one takes up more memory, so best not make it too high as a lot of players may have potential to take up a lot of memory.
+stop_ghost: 250
+
+particle:
+  fill: DOLPHIN
+  race: WAX_ON
+
+highscores:
+  world:
+  world_nether:
+  world_the_end:
