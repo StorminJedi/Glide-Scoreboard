@@ -1,5 +1,7 @@
 # Glide Scoreboard
-Times a player from a start line (Light Block 0) to the finish line (Light Block 15) and tracks a player's best scores as well as the map's top players and their times. Keeps ghost data for the record holder of the map
+Times a player from a start line (Light Block 0) to the finish line (Light Block 15) and tracks a player's best scores as well as the map's top players and their times. Keeps ghost data for the record holder of the map.
+
+Intended as a Bukkit Plugin for Minecraft 1.21.1
 
 ![Example](image.png)
 ![Example2](image2.png)
