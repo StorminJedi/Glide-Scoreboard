@@ -16,8 +16,8 @@ When the player is in a world listed in the config.yml, it shows the player's to
 
 ### Usage:</br>
 
-The following commands are available for this plugin:
-
+The following commands are available for this plugin:</br>
+</br>
 ```/glidescoreboard add <worldname>```
 - Must be run as OP
 - Adds the world to the list of worlds that will track a player's times and Ghost Data
