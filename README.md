@@ -11,6 +11,8 @@ When the player is in a world listed in the config.yml, it shows the player's to
 ### Requires:
 - [LuckPerms](https://github.com/LuckPerms/LuckPerms)
   - This is needed to properly let players turn on or off ghost particles by giving them the ```glidescoreboard.showghostdata``` permission. If players don't want to see the ghost particles, simply remove this permission using commands. I did this on my minigame server by using the [ItemJoin plugin](https://github.com/RockinChaos/ItemJoin) to give players glass panes that changed their permission on the fly, no rejoining needed!
+- Not strictly necessary, but the [Multiverse Plugin](https://github.com/Multiverse/Multiverse-Core) is VERY helpful.
+  - This plugin is used to add different worlds/maps and assign names to them.
 
 ### Usage:</br>
 
