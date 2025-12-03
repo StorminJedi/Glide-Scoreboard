@@ -13,6 +13,7 @@ When the player is in a world listed in the config.yml, it shows the player's to
 ### Requires:
 - [LuckPerms](https://github.com/LuckPerms/LuckPerms)
   - This is needed to properly let players turn on or off ghost particles by giving them the ```glidescoreboard.showghostdata``` permission. If players don't want to see the ghost particles, simply remove this permission using commands. I did this on my minigame server by using the [ItemJoin plugin](https://github.com/RockinChaos/ItemJoin) to give players glass panes that changed their permission on the fly, no rejoining needed!
+  - Also needed to control the new option, ```require_permission_for_public```. When set to ```true```, players need to have the ```glide.publicresults``` permission set to true for their scores to show in the Top 5 for each map and the lobby world. This can help cut down on cheated scores if you only give verified players the ```glide.publicresults``` permission. By default, however, it's set to ```false```.
 - Not strictly necessary, but the [Multiverse Plugin](https://github.com/Multiverse/Multiverse-Core) is VERY helpful.
   - This plugin is used to add different worlds/maps and assign names to them.
 
@@ -46,6 +47,8 @@ worlds:
 
 lobby:
 - glide_lobby
+
+require_permission_for_public: false
 
 # Stop recording time after this many seconds.
 stop_timer: 900
@@ -82,6 +85,7 @@ highscores:
 ```
 - First, it provides a list of worlds where the plugin is enabled. In this example, I have "glide_cavern" and "glide_temple".
 - Next, you can specify which world is your "lobby". This creates a scoreboard that shows the top times for each world listed above, and the player who holds the record. If you don't want a lobby world, you can simply put ```lobby: []```
+- ```require_permission_for_public``` is set to ```false``` by default. When enabled, it makes it so players can set personal records, but if the player doesn't have the ```glide.publicresults``` permission set to ```true```, the players records will NOT show up in the Top 5 for the map, or in the lobby world. This can help with cheaters if you set this option to ```true``` and only give verified players the ```glide.publicresults``` permission.
 - The ```stop_timer:``` section puts a limit, in seconds, on how long a player can be racing before their time ends and the plugin stops tracking them. This is to prevent players from remaining idle and filling up memory.
 - The ```stop_ghost:``` section is very similar to ```stop_timer:```, but stops collecting ghost data after this many seconds. Ghost data takes up much more memory than the regular timer, so that is why the default is 250 seconds.
 - This one is fun, the ```particle:``` for the ```fill:``` and ```race:```. This uses Minecraft's particle system to show the path the fastest racer took. Since it places a particle at the position of every tick the fastest racer took, when a player starts the race, it replaces each particle in the ```fill:``` with the ```race:``` particle, simulating the position of the fastest racer! The defaults work really well, but feel free to experiment.
