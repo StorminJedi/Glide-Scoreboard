@@ -6,6 +6,11 @@ worlds:
 lobby:
   - test
 
+# Set to true to require 'glide.publicresults' permission for public leaderboards and ghost data
+# If set to 'true', players can see their personal top 5 scores, but only people with the 'glide.publicresults' permission can have scores that will show in the Lobby world and the top 5 for each map.
+# Useful to help prevent cheaters since you need to manually set each player to allow their score to show to everyone else. When enabled and without the correct permission, cheaters won't have their score show up globally.
+require_permission_for_public: false
+
 # Stop recording time after this many seconds. This stops players from constantly filling up memory with a race time. Default is 900, best not exceed 998 seconds
 stop_timer: 900
 
