@@ -693,9 +693,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         boolean isMapRecord = false;
         if (hasPublicPermission) {
             isMapRecord = worldScores.entrySet().stream()
-                    .filter(entry -> !requirePermissionForPublic ||
-                            Bukkit.getOfflinePlayer(entry.getKey()).getPlayer() == null ||
-                            Bukkit.getOfflinePlayer(entry.getKey()).getPlayer().hasPermission("glide.publicresults"))
+                    .filter(entry -> hasPublicPermission(entry.getKey()))
                     .flatMap(entry -> entry.getValue().stream())
                     .noneMatch(score -> score < timeTakenMillis);
 
@@ -827,97 +825,98 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
     private void updateScoreboard(Player player) {
         String worldName = player.getWorld().getName();
 
-        // Check for lobby world scoreboard
+        // Lobby scoreboard
         if (worldName.equals(lobbyWorld)) {
             updateLobbyScoreboard(player);
             return;
         }
 
-        // Normal world scoreboard
         Map<String, List<Long>> worldScores = worldHighScores.get(worldName);
-        if (worldScores == null) {
-            return;
-        }
+        if (worldScores == null) return;
 
-        // Get or create scoreboard and objective
+        // Get or create scoreboard
         Scoreboard board = player.getScoreboard();
         if (board == Bukkit.getScoreboardManager().getMainScoreboard()) {
             board = Bukkit.getScoreboardManager().getNewScoreboard();
             player.setScoreboard(board);
         }
 
+        // Get/create objective
         Objective objective = board.getObjective("highscores");
         if (objective == null) {
             objective = board.registerNewObjective("highscores", "dummy", ChatColor.GOLD + "High Scores");
             objective.setDisplaySlot(DisplaySlot.SIDEBAR);
         }
 
-        // Clear all existing scores
-        for (String entry : board.getEntries()) {
-            board.resetScores(entry);
-        }
+        // Track active entries so we only remove unused ones
+        Set<String> newEntries = new HashSet<>();
 
-        // Top 5 Players (filtered by permission if required)
-        List<Map.Entry<String, List<Long>>> sortedPlayers;
-        if (requirePermissionForPublic) {
-            sortedPlayers = worldScores.entrySet().stream()
-                    .filter(entry -> hasPublicPermission(entry.getKey()))
-                    .sorted((a, b) -> Long.compare(
-                            a.getValue().isEmpty() ? Long.MAX_VALUE : a.getValue().get(0),
-                            b.getValue().isEmpty() ? Long.MAX_VALUE : b.getValue().get(0)
-                    ))
-                    .limit(5)
-                    .collect(Collectors.toList());
+        int scoreValue = 8;
+
+        // --- TIMER FIRST (must claim slot 8) ---
+        Long startTime = playerStartTimes.get(player.getUniqueId());
+        String timeEntry;
+        if (startTime != null) {
+            long currentTimeMillis = System.currentTimeMillis() - startTime;
+            timeEntry = String.format(ChatColor.GREEN + "Current: %.1f", currentTimeMillis / 1000.0);
         } else {
-            sortedPlayers = worldScores.entrySet().stream()
-                    .sorted((a, b) -> Long.compare(
-                            a.getValue().isEmpty() ? Long.MAX_VALUE : a.getValue().get(0),
-                            b.getValue().isEmpty() ? Long.MAX_VALUE : b.getValue().get(0)
-                    ))
-                    .limit(5)
-                    .collect(Collectors.toList());
+            timeEntry = ChatColor.YELLOW + "Not started";
         }
 
-        int scoreValue = 7;
+        objective.getScore(timeEntry).setScore(scoreValue--);
+        newEntries.add(timeEntry);
+
+        // --- Top 5 ---
+        List<Map.Entry<String, List<Long>>> sortedPlayers =
+                (requirePermissionForPublic ?
+                        worldScores.entrySet().stream().filter(e -> hasPublicPermission(e.getKey()))
+                        : worldScores.entrySet().stream())
+                        .sorted((a, b) -> Long.compare(
+                                a.getValue().isEmpty() ? Long.MAX_VALUE : a.getValue().get(0),
+                                b.getValue().isEmpty() ? Long.MAX_VALUE : b.getValue().get(0)
+                        ))
+                        .limit(5)
+                        .collect(Collectors.toList());
+
         for (Map.Entry<String, List<Long>> entry : sortedPlayers) {
             if (!entry.getValue().isEmpty()) {
-                String displayName = String.format("%.2f %s", entry.getValue().get(0) / 1000.0, entry.getKey());
-                Score scoreEntry = objective.getScore(displayName);
-                scoreEntry.setScore(scoreValue);
+                String display = String.format("%.2f %s",
+                        entry.getValue().get(0) / 1000.0,
+                        entry.getKey());
+                objective.getScore(display).setScore(scoreValue);
+                newEntries.add(display);
                 scoreValue--;
             }
         }
 
-        // Personal Records
-        String playerName = player.getName();
-        List<Long> playerScores = worldScores.get(playerName);
+        // --- Personal Records ---
+        List<Long> playerScores = worldScores.get(player.getName());
         if (playerScores != null && !playerScores.isEmpty()) {
-            // Add a blank line before personal records
-            Score blankLine = objective.getScore(" ");
-            blankLine.setScore(scoreValue--);
 
-            Score personalRecordsTitle = objective.getScore(ChatColor.GREEN + "Personal Records:");
-            personalRecordsTitle.setScore(scoreValue--);
+            // blank line
+            String blank = " ";
+            objective.getScore(blank).setScore(scoreValue--);
+            newEntries.add(blank);
 
-            for (Long score : playerScores) {
-                String personalScore = String.format("%.2f", score / 1000.0);
-                Score personalScoreEntry = objective.getScore(personalScore);
-                personalScoreEntry.setScore(scoreValue--);
+            String title = ChatColor.GREEN + "Personal Records:";
+            objective.getScore(title).setScore(scoreValue--);
+            newEntries.add(title);
+
+            for (Long s : playerScores) {
+                String personal = String.format("%.2f", s / 1000.0) + ChatColor.RESET;
+                objective.getScore(personal).setScore(scoreValue--);
+                newEntries.add(personal);
             }
         }
 
-        // Current run timer
-        Long startTime = playerStartTimes.get(player.getUniqueId());
-        if (startTime != null) {
-            long currentTimeMillis = System.currentTimeMillis() - startTime;
-            String timeDisplay = String.format(ChatColor.GREEN + "Current: %.1f", currentTimeMillis / 1000.0);
-            Score currentTimeScore = objective.getScore(timeDisplay);
-            currentTimeScore.setScore(8);
-        } else {
-            Score notStartedScore = objective.getScore(ChatColor.YELLOW + "Not started");
-            notStartedScore.setScore(8);
+        // --- Remove Only Unused Entries (NO FLICKER) ---
+        for (String old : new HashSet<>(board.getEntries())) {
+            if (!newEntries.contains(old)) {
+                board.resetScores(old);
+            }
         }
     }
+
 
     private void updateLobbyScoreboard(Player player) {
         // Check if the player is in a lobby world
