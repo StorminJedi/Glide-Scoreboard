@@ -83,6 +83,9 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
 
         loadHighScores();
 
+        // Preload LuckPerms user data for all players in high scores
+        preloadLuckPermsUsers();
+
         getServer().getPluginManager().registerEvents(this, this);
         getCommand("glidescoreboard").setExecutor(this);
 
@@ -130,6 +133,45 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         }
     }
 
+    private void preloadLuckPermsUsers() {
+        if (luckPerms == null || !requirePermissionForPublic) {
+            return;
+        }
+
+        getLogger().info("Preloading LuckPerms user data for permission checks...");
+
+        // Collect all unique player names from high scores
+        Set<String> allPlayers = new HashSet<>();
+        for (Map<String, List<Long>> worldScores : worldHighScores.values()) {
+            allPlayers.addAll(worldScores.keySet());
+        }
+
+        if (allPlayers.isEmpty()) {
+            getLogger().info("No players to preload.");
+            return;
+        }
+
+        // Load all users asynchronously
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            int loaded = 0;
+            for (String playerName : allPlayers) {
+                try {
+                    UUID playerUUID = Bukkit.getOfflinePlayer(playerName).getUniqueId();
+
+                    // Load user if not already cached
+                    if (luckPerms.getUserManager().getUser(playerUUID) == null) {
+                        luckPerms.getUserManager().loadUser(playerUUID).join();
+                        loaded++;
+                    }
+                } catch (Exception e) {
+                    getLogger().warning("Failed to preload user " + playerName + ": " + e.getMessage());
+                }
+            }
+
+            getLogger().info("Preloaded " + loaded + " LuckPerms users for permission checks.");
+        });
+    }
+
     private void setupLuckPerms() {
         if (getServer().getPluginManager().getPlugin("LuckPerms") != null) {
             try {
@@ -163,7 +205,15 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         if (luckPerms != null) {
             try {
                 UUID playerUUID = Bukkit.getOfflinePlayer(playerName).getUniqueId();
+
+                // Try to get cached user first
                 User user = luckPerms.getUserManager().getUser(playerUUID);
+
+                // If user is not loaded, load them synchronously (blocking)
+                if (user == null) {
+                    user = luckPerms.getUserManager().loadUser(playerUUID).join();
+                }
+
                 if (user != null) {
                     CachedPermissionData permissionData = user.getCachedData().getPermissionData();
                     return permissionData.checkPermission("glide.publicresults").asBoolean();
@@ -789,16 +839,29 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             return;
         }
 
-        ScoreboardManager manager = Bukkit.getScoreboardManager();
-        Scoreboard board = manager.getNewScoreboard();
-        Objective objective = board.registerNewObjective("highscores", "dummy", ChatColor.GOLD + "High Scores");
-        objective.setDisplaySlot(DisplaySlot.SIDEBAR);
+        // Get or create scoreboard and objective
+        Scoreboard board = player.getScoreboard();
+        if (board == Bukkit.getScoreboardManager().getMainScoreboard()) {
+            board = Bukkit.getScoreboardManager().getNewScoreboard();
+            player.setScoreboard(board);
+        }
+
+        Objective objective = board.getObjective("highscores");
+        if (objective == null) {
+            objective = board.registerNewObjective("highscores", "dummy", ChatColor.GOLD + "High Scores");
+            objective.setDisplaySlot(DisplaySlot.SIDEBAR);
+        }
+
+        // Clear all existing scores
+        for (String entry : board.getEntries()) {
+            board.resetScores(entry);
+        }
 
         // Top 5 Players (filtered by permission if required)
         List<Map.Entry<String, List<Long>>> sortedPlayers;
         if (requirePermissionForPublic) {
             sortedPlayers = worldScores.entrySet().stream()
-                    .filter(entry -> hasPublicPermission(entry.getKey())) // Use helper method
+                    .filter(entry -> hasPublicPermission(entry.getKey()))
                     .sorted((a, b) -> Long.compare(
                             a.getValue().isEmpty() ? Long.MAX_VALUE : a.getValue().get(0),
                             b.getValue().isEmpty() ? Long.MAX_VALUE : b.getValue().get(0)
@@ -854,8 +917,6 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             Score notStartedScore = objective.getScore(ChatColor.YELLOW + "Not started");
             notStartedScore.setScore(8);
         }
-
-        player.setScoreboard(board);
     }
 
     private void updateLobbyScoreboard(Player player) {
@@ -864,11 +925,23 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             return;
         }
 
-        // Rest of the method remains the same
-        ScoreboardManager manager = Bukkit.getScoreboardManager();
-        Scoreboard board = manager.getNewScoreboard();
-        Objective objective = board.registerNewObjective("worldrecords", "dummy", ChatColor.GOLD + "Records");
-        objective.setDisplaySlot(DisplaySlot.SIDEBAR);
+        // Get or create scoreboard and objective
+        Scoreboard board = player.getScoreboard();
+        if (board == Bukkit.getScoreboardManager().getMainScoreboard()) {
+            board = Bukkit.getScoreboardManager().getNewScoreboard();
+            player.setScoreboard(board);
+        }
+
+        Objective objective = board.getObjective("worldrecords");
+        if (objective == null) {
+            objective = board.registerNewObjective("worldrecords", "dummy", ChatColor.GOLD + "Records");
+            objective.setDisplaySlot(DisplaySlot.SIDEBAR);
+        }
+
+        // Clear all existing scores
+        for (String entry : board.getEntries()) {
+            board.resetScores(entry);
+        }
 
         int scoreValue = 7;
         for (String world : config.getStringList("worlds")) {
@@ -882,7 +955,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             if (requirePermissionForPublic) {
                 topRecord = worldScores.entrySet().stream()
                         .filter(entry -> !entry.getValue().isEmpty())
-                        .filter(entry -> hasPublicPermission(entry.getKey())) // Use helper method
+                        .filter(entry -> hasPublicPermission(entry.getKey()))
                         .min(Comparator.comparingLong(entry -> entry.getValue().get(0)));
             } else {
                 topRecord = worldScores.entrySet().stream()
@@ -901,8 +974,6 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
                 scoreEntry.setScore(scoreValue--);
             }
         }
-
-        player.setScoreboard(board);
     }
 
     private void handleStopRace(CommandSender sender, String playerName) {
