@@ -2,6 +2,7 @@ name: glidescoreboard
 version: '1.0'
 main: me.storminjedi.glidescoreboard.Glidescoreboard
 api-version: '1.21'
+softdepend: [LuckPerms]
 
 commands:
   glidescoreboard:
