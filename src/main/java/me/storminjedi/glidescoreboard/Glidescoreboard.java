@@ -35,7 +35,13 @@ import java.io.File;
 import java.io.IOException;
 import java.util.stream.Collectors;
 
+import net.luckperms.api.LuckPerms;
+import net.luckperms.api.model.user.User;
+import net.luckperms.api.cacheddata.CachedPermissionData;
+
+
 public class Glidescoreboard extends JavaPlugin implements Listener {
+    private boolean requirePermissionForPublic;
     private int stopTimerSeconds;
     private int stopGhostSeconds;
     private FileConfiguration config;
@@ -53,6 +59,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
     private Set<UUID> notifiedPlayers; // Track players notified for ghost data
     private Particle fillParticle;
     private Particle raceParticle;
+    private LuckPerms luckPerms;
 
     @Override
     public void onEnable() {
@@ -63,6 +70,9 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         playerScoreboardTasks = new HashMap<>();
         playerGhostData = new HashMap<>();
         notifiedPlayers = new HashSet<>();
+
+        // Try to hook into LuckPerms (optional)
+        setupLuckPerms();
 
         loadParticleSettings();
 
@@ -111,6 +121,61 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         // Start ghost realtime-visualization task
         startGhostPositionUpdate();
 
+        requirePermissionForPublic = config.getBoolean("require_permission_for_public", false);
+
+        // Warn if permission filtering is enabled but LuckPerms isn't available
+        if (requirePermissionForPublic && luckPerms == null) {
+            getLogger().warning("require_permission_for_public is enabled but LuckPerms is not installed!");
+            getLogger().warning("Permission filtering will fall back to online players only.");
+        }
+    }
+
+    private void setupLuckPerms() {
+        if (getServer().getPluginManager().getPlugin("LuckPerms") != null) {
+            try {
+                var registration = getServer().getServicesManager().getRegistration(LuckPerms.class);
+                if (registration != null) {
+                    luckPerms = registration.getProvider();
+                    getLogger().info("LuckPerms found! Permission-based filtering enabled.");
+                }
+            } catch (Exception e) {
+                luckPerms = null;
+                getLogger().warning("Could not hook into LuckPerms: " + e.getMessage());
+            }
+        } else {
+            luckPerms = null;
+            getLogger().info("LuckPerms not found. Running without permission-based filtering.");
+        }
+    }
+
+    private boolean hasPublicPermission(String playerName) {
+        if (!requirePermissionForPublic) {
+            return true;
+        }
+
+        // Try online player first (works with or without LuckPerms)
+        Player onlinePlayer = Bukkit.getPlayer(playerName);
+        if (onlinePlayer != null) {
+            return onlinePlayer.hasPermission("glide.publicresults");
+        }
+
+        // If LuckPerms is available, check offline player
+        if (luckPerms != null) {
+            try {
+                UUID playerUUID = Bukkit.getOfflinePlayer(playerName).getUniqueId();
+                User user = luckPerms.getUserManager().getUser(playerUUID);
+                if (user != null) {
+                    CachedPermissionData permissionData = user.getCachedData().getPermissionData();
+                    return permissionData.checkPermission("glide.publicresults").asBoolean();
+                }
+            } catch (Exception e) {
+                getLogger().warning("Error checking LuckPerms permission for " + playerName + ": " + e.getMessage());
+            }
+        }
+
+        // Fallback: if LuckPerms isn't available and player is offline,
+        // default to true (show everyone's scores)
+        return true;
     }
 
     private void loadParticleSettings() {
@@ -327,6 +392,11 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
     private void recordGhostPosition(Player player) {
         UUID playerUUID = player.getUniqueId();
 
+        // Check if permission is required and player doesn't have it
+        if (requirePermissionForPublic && !player.hasPermission("glide.publicresults")) {
+            return; // Don't record ghost data for players without permission
+        }
+
         // Check if the player is currently racing
         Long startTime = playerStartTimes.get(playerUUID);
         if (startTime != null) {
@@ -410,6 +480,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         loadHighScores();
         loadParticleSettings();
         loadTimerSettings();
+        requirePermissionForPublic = config.getBoolean("require_permission_for_public", false);
 
         // Restart scoreboards for all applicable players
         for (Player player : Bukkit.getOnlinePlayers()) {
@@ -563,37 +634,55 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
     private void processResult(Player player, String worldName, long timeTakenMillis) {
         Map<String, List<Long>> worldScores = worldHighScores.computeIfAbsent(worldName, k -> new HashMap<>());
         String playerName = player.getName();
+        boolean hasPublicPermission = hasPublicPermission(playerName); // Use helper method
 
         // Get or create player's score list
         List<Long> playerScores = worldScores.computeIfAbsent(playerName, k -> new ArrayList<>());
 
-        // Check if this is the fastest time ever for this world
-        boolean isMapRecord = worldScores.values().stream()
-                .flatMap(List::stream)
-                .noneMatch(score -> score < timeTakenMillis);
+        // Check if this is the fastest time ever for this world (only among players with permission if required)
+        boolean isMapRecord = false;
+        if (hasPublicPermission) {
+            isMapRecord = worldScores.entrySet().stream()
+                    .filter(entry -> !requirePermissionForPublic ||
+                            Bukkit.getOfflinePlayer(entry.getKey()).getPlayer() == null ||
+                            Bukkit.getOfflinePlayer(entry.getKey()).getPlayer().hasPermission("glide.publicresults"))
+                    .flatMap(entry -> entry.getValue().stream())
+                    .noneMatch(score -> score < timeTakenMillis);
 
-        if (isMapRecord) {
-            List<Location> ghostLocations = playerGhostData.get(player.getUniqueId());
-            if (ghostLocations != null) {
-                saveGhostData(worldName, ghostLocations);
+            if (isMapRecord) {
+                List<Location> ghostLocations = playerGhostData.get(player.getUniqueId());
+                if (ghostLocations != null) {
+                    saveGhostData(worldName, ghostLocations);
+                }
             }
         }
 
         // Clear ghost data for this player
         playerGhostData.remove(player.getUniqueId());
 
-        // Find the top 5 times across all players
-        List<Long> topFiveTimes = worldScores.values().stream()
-                .flatMap(List::stream)
-                .sorted()
-                .limit(5)
-                .collect(Collectors.toList());
+        // Find the top 5 times (only among players with permission if required)
+        List<Long> topFiveTimes;
+        if (requirePermissionForPublic) {
+            topFiveTimes = worldScores.entrySet().stream()
+                    .filter(entry -> hasPublicPermission(entry.getKey())) // Use helper method
+                    .flatMap(entry -> entry.getValue().stream())
+                    .sorted()
+                    .limit(5)
+                    .collect(Collectors.toList());
+        } else {
+            topFiveTimes = worldScores.values().stream()
+                    .flatMap(List::stream)
+                    .sorted()
+                    .limit(5)
+                    .collect(Collectors.toList());
+        }
 
         // Check if this time is a top 5 record
-        boolean isTopFiveRecord = topFiveTimes.isEmpty() || timeTakenMillis < topFiveTimes.get(topFiveTimes.size() - 1);
+        boolean isTopFiveRecord = hasPublicPermission &&
+                (topFiveTimes.isEmpty() || timeTakenMillis < topFiveTimes.get(topFiveTimes.size() - 1));
 
-        // If this time is slower than the 5th best time, don't add it
-        if (playerScores.size() == 5 && timeTakenMillis >= playerScores.get(playerScores.size() - 1)) {
+        // If this time is slower than the 5th best time, don't add it (only for players with permission)
+        if (hasPublicPermission && playerScores.size() == 5 && timeTakenMillis >= playerScores.get(playerScores.size() - 1)) {
             String subtitle = String.format("Finished in %.2f seconds", timeTakenMillis / 1000.0);
             ChatColor subtitleColor = ChatColor.GREEN;
             String unicodeImage = "\uE001  ";
@@ -602,7 +691,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             return;
         }
 
-        // Add the new time
+        // Add the new time (always add for personal tracking)
         playerScores.add(timeTakenMillis);
 
         // Sort the scores
@@ -622,10 +711,10 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         // Title and subtitle logic
         String subtitle;
         ChatColor subtitleColor;
-        if (isMapRecord) {
+        if (isMapRecord && hasPublicPermission) {
             subtitle = "New Map Record!";
             subtitleColor = ChatColor.GOLD;
-        } else if (isTopFiveRecord && isNewPersonalBest) {
+        } else if (isTopFiveRecord && isNewPersonalBest && hasPublicPermission) {
             subtitle = "New Top 5 Record!";
             subtitleColor = ChatColor.YELLOW;
         } else if (isNewPersonalBest) {
@@ -639,12 +728,13 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         String unicodeImage = "\uE001  ";
         player.sendTitle(unicodeImage, subtitleColor + subtitle, 10, 70, 20);
 
-        saveHighScores();
+        // Only save if player has permission (for public leaderboard)
+        if (hasPublicPermission) {
+            saveHighScores();
+        }
 
         playerStartTimes.remove(player.getUniqueId());
-
         playerGhostProgress.remove(player.getUniqueId());
-
         notifiedPlayers.remove(player.getUniqueId());
     }
 
@@ -704,14 +794,26 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         Objective objective = board.registerNewObjective("highscores", "dummy", ChatColor.GOLD + "High Scores");
         objective.setDisplaySlot(DisplaySlot.SIDEBAR);
 
-        // Top 5 Players
-        List<Map.Entry<String, List<Long>>> sortedPlayers = worldScores.entrySet().stream()
-                .sorted((a, b) -> Long.compare(
-                        a.getValue().isEmpty() ? Long.MAX_VALUE : a.getValue().get(0),
-                        b.getValue().isEmpty() ? Long.MAX_VALUE : b.getValue().get(0)
-                ))
-                .limit(5)
-                .collect(Collectors.toList());
+        // Top 5 Players (filtered by permission if required)
+        List<Map.Entry<String, List<Long>>> sortedPlayers;
+        if (requirePermissionForPublic) {
+            sortedPlayers = worldScores.entrySet().stream()
+                    .filter(entry -> hasPublicPermission(entry.getKey())) // Use helper method
+                    .sorted((a, b) -> Long.compare(
+                            a.getValue().isEmpty() ? Long.MAX_VALUE : a.getValue().get(0),
+                            b.getValue().isEmpty() ? Long.MAX_VALUE : b.getValue().get(0)
+                    ))
+                    .limit(5)
+                    .collect(Collectors.toList());
+        } else {
+            sortedPlayers = worldScores.entrySet().stream()
+                    .sorted((a, b) -> Long.compare(
+                            a.getValue().isEmpty() ? Long.MAX_VALUE : a.getValue().get(0),
+                            b.getValue().isEmpty() ? Long.MAX_VALUE : b.getValue().get(0)
+                    ))
+                    .limit(5)
+                    .collect(Collectors.toList());
+        }
 
         int scoreValue = 7;
         for (Map.Entry<String, List<Long>> entry : sortedPlayers) {
@@ -775,10 +877,18 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
                 continue;
             }
 
-            // Find top record for this world
-            Optional<Map.Entry<String, List<Long>>> topRecord = worldScores.entrySet().stream()
-                    .filter(entry -> !entry.getValue().isEmpty())
-                    .min(Comparator.comparingLong(entry -> entry.getValue().get(0)));
+            // Find top record for this world (filtered by permission if required)
+            Optional<Map.Entry<String, List<Long>>> topRecord;
+            if (requirePermissionForPublic) {
+                topRecord = worldScores.entrySet().stream()
+                        .filter(entry -> !entry.getValue().isEmpty())
+                        .filter(entry -> hasPublicPermission(entry.getKey())) // Use helper method
+                        .min(Comparator.comparingLong(entry -> entry.getValue().get(0)));
+            } else {
+                topRecord = worldScores.entrySet().stream()
+                        .filter(entry -> !entry.getValue().isEmpty())
+                        .min(Comparator.comparingLong(entry -> entry.getValue().get(0)));
+            }
 
             if (topRecord.isPresent()) {
                 String worldName = world.replace("glide_", "").replace("_", " ");
