@@ -42,61 +42,42 @@ The following commands are available for this plugin:</br>
 Here is an example config we can look at:
 ```
 worlds:
-- glide_cavern
-- glide_temple
+  - world
+  - world_nether
+  - world_the_end
 
 lobby:
-- glide_lobby
+  - test
 
-require_permission_for_public: false
-
-# Stop recording time after this many seconds.
+# Stop recording time after this many seconds. This stops players from constantly filling up memory with a race time. Default is 900, best not exceed 998 seconds
 stop_timer: 900
 
-# Similar to above, but after how many seconds to stop recording ghost data.
+# Similar to above, but after how many seconds to stop recording ghost data. This one takes up more memory, so best not make it too high as a lot of players may have potential to take up a lot of memory.
 stop_ghost: 250
+
+# How many past ghost data files to keep per world (not counting the current record).
+# For example, 10 means ghostdata.yml (newest) + ghostdata1.yml through ghostdata10.yml (history).
+max_ghost_history: 10
 
 particle:
   fill: DOLPHIN
   race: WAX_ON
-
-highscores:
-  glide_cavern:
-    player:
-      StorminJedi:
-      - 76700
-      - 79900
-      - 81300
-      - 81900
-      - 83400
-      GingeySnep:
-      - 81450
-      - 83000
-      - 85200
-      - 119100
-  glide_temple:
-    player:
-      StorminJedi:
-      - 99050
-      - 101550
-      - 103500
-      - 109800
-      - 236550
 ```
 - First, it provides a list of worlds where the plugin is enabled. In this example, I have "glide_cavern" and "glide_temple".
 - Next, you can specify which world is your "lobby". This creates a scoreboard that shows the top times for each world listed above, and the player who holds the record. If you don't want a lobby world, you can simply put ```lobby: []```
 - ```require_permission_for_public``` is set to ```false``` by default. When enabled, it makes it so players can set personal records, but if the player doesn't have the ```glide.publicresults``` permission set to ```true```, the players records will NOT show up in the Top 5 for the map, or in the lobby world. This can help with cheaters if you set this option to ```true``` and only give verified players the ```glide.publicresults``` permission.
 - The ```stop_timer:``` section puts a limit, in seconds, on how long a player can be racing before their time ends and the plugin stops tracking them. This is to prevent players from remaining idle and filling up memory.
 - The ```stop_ghost:``` section is very similar to ```stop_timer:```, but stops collecting ghost data after this many seconds. Ghost data takes up much more memory than the regular timer, so that is why the default is 250 seconds.
+- The ```max_ghost_history:``` is how many previous ghostdata files should be kept. The default is 10. Each new ghostdata will be called "ghostdata_{username}.yml" and older ghostdata files will have a number after the 'ghostdata' part, such as "ghostdata3_{username}.yml". After a new record is set, the ghostdata moves down the stack by changing the number so when alphabetically sorted, you can see the order of the ghostdata.
 - This one is fun, the ```particle:``` for the ```fill:``` and ```race:```. This uses Minecraft's particle system to show the path the fastest racer took. Since it places a particle at the position of every tick the fastest racer took, when a player starts the race, it replaces each particle in the ```fill:``` with the ```race:``` particle, simulating the position of the fastest racer! The defaults work really well, but feel free to experiment.
 - And finally, the list of players and their top 5 scores. This list can get REALLY long since each player for each world can have up to 5 scores. This is where the plugin gathers the data to see who holds records and if any records have been broken.
 
 ### NOTES:
--REMEMBER! Ghost data records the X, Y, and Z position of every racer every tick, up to the limit set in ```stop_ghost:```. This can become memory-intensive if there are enough players, so keep an eye on it! Saving the ghost data to a file isn't too bad, as there is only one recording per map.
+-REMEMBER! Ghost data records the X, Y, and Z position of every racer every tick, up to the limit set in ```stop_ghost:```. This can become memory-intensive if there are enough players, so keep an eye on it! Saving the ghost data to a file isn't too bad, as it is only about 15-20kb per file of ghostdata.
 - Times are taken by calculating the millisecond the plugin detects when the player has started (after rounding DOWN to the nearest tick (0.05 seconds)), and comparing it to the millisecond the plugin detects the player has finished the race (after rounding DOWN to the nearest tick (0.05 seconds)). This plugin can only be accurate down to the tick; thus, rounding is needed since the plugin grabs a time associated with milliseconds.
 - When the player finishes a race, a custom Unicode character is shown. In my Glide maps, this is an image that is provided with a custom resource pack. It will also show the players' time, and if they got a new record or top 5, it will show a custom message!
-- Ghost data is stored in "ghostdata.yml". It simply lists the world the ghost data is in, along with a list containing the X, Y, and Z positions the player was in when they got the fastest record. This data is visualized. Ghost particles should appear if they are within 75 blocks of players, more than a standard particle.
-- If the player beats the record for the map, assuming the time it took is below what is listed in the config.yml ```stop_ghost:```, it will take the player's ghost data, and replace the old ghost data. Players should then see the new ghost data as soon as it gets saved.
+- Ghost data is stored in a folder called "ghostdata" with subfolders for each world. The files are called "ghostdata{number}_{username}.yml". It simply lists the world the ghost data is in, along with a list containing the X, Y, and Z positions the player was in when they got the fastest record. This data is visualized. Ghost particles should appear if they are within 75 blocks of players, more than a standard particle. Any changes made to the files manually need to be reloaded in-game using the ```/glidescoreboard reload``` command.
+- Map scores and records are stored in a folder called "highscores" and each map has its own .yml file containing all the player scores for that map. Each player has their top 5 records kept. Any changes made to the files manually need to be reloaded in-game using the ```/glidescoreboard reload``` command.
 - The scoreboard refreshes every 2 ticks (0.1 seconds), so when players are racing, they can see their current time down to 1/10th of a second!
 
 <br/>
