@@ -11,21 +11,16 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
-import org.bukkit.Bukkit;
-import org.bukkit.ChatColor;
 import org.bukkit.Location;
-import org.bukkit.configuration.file.FileConfiguration;
-import org.bukkit.configuration.file.YamlConfiguration;
-import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
-import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scoreboard.*;
 import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.Particle;
@@ -35,23 +30,23 @@ import java.io.File;
 import java.io.IOException;
 import java.util.stream.Collectors;
 
-import net.luckperms.api.LuckPerms;
-import net.luckperms.api.model.user.User;
-import net.luckperms.api.cacheddata.CachedPermissionData;
-
-
 public class Glidescoreboard extends JavaPlugin implements Listener {
-    private boolean requirePermissionForPublic;
     private int stopTimerSeconds;
     private int stopGhostSeconds;
+    private int maxGhostHistory; // Max number of ghost files to keep per world
     private FileConfiguration config;
     private Map<UUID, Long> playerStartTimes;
     private Map<String, Map<String, List<Long>>> worldHighScores;
     private Map<UUID, BukkitTask> playerScoreboardTasks;
     private String lobbyWorld;
     private Map<UUID, List<Location>> playerGhostData;
-    private File ghostDataFile;
-    private FileConfiguration ghostData;
+
+    // Ghost data folder structure: ghostdata/<worldname>/ghostdata.yml, ghostdata1.yml, ...
+    private File ghostDataFolder;
+
+    // Highscores folder structure: highscores/<worldname>.yml
+    private File highscoresFolder;
+
     private Map<String, List<Location>> worldGhostLocations; // Store ghost locations by world
     private BukkitTask ghostVisualizerTask; // Task for showing particles
     private static final double VIEW_DISTANCE = 75.0; // Maximum distance to show particles
@@ -59,7 +54,6 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
     private Set<UUID> notifiedPlayers; // Track players notified for ghost data
     private Particle fillParticle;
     private Particle raceParticle;
-    private LuckPerms luckPerms;
 
     @Override
     public void onEnable() {
@@ -71,20 +65,18 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         playerGhostData = new HashMap<>();
         notifiedPlayers = new HashSet<>();
 
-        // Try to hook into LuckPerms (optional)
-        setupLuckPerms();
-
         loadParticleSettings();
-
         loadTimerSettings();
 
         // Load lobby world
         List<String> lobbyWorlds = config.getStringList("lobby");
 
-        loadHighScores();
+        // Set up highscores folder, migrating legacy config.yml data if needed
+        highscoresFolder = new File(getDataFolder(), "highscores");
+        highscoresFolder.mkdirs();
+        migrateLegacyHighScores();
 
-        // Preload LuckPerms user data for all players in high scores
-        preloadLuckPermsUsers();
+        loadHighScores();
 
         getServer().getPluginManager().registerEvents(this, this);
         getCommand("glidescoreboard").setExecutor(this);
@@ -94,11 +86,10 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             startScoreboardUpdate(player);
         }
 
-        ghostDataFile = new File(getDataFolder(), "ghostdata.yml");
-        if (!ghostDataFile.exists()) {
-            saveResource("ghostdata.yml", false);
-        }
-        ghostData = YamlConfiguration.loadConfiguration(ghostDataFile);
+        // Set up ghost data folder, migrating legacy file if needed
+        ghostDataFolder = new File(getDataFolder(), "ghostdata");
+        migrateLegacyGhostData();
+        ghostDataFolder.mkdirs();
 
         // Start ghost data collection for racing players
         Bukkit.getScheduler().runTaskTimer(this, () -> {
@@ -123,113 +114,248 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
 
         // Start ghost realtime-visualization task
         startGhostPositionUpdate();
-
-        requirePermissionForPublic = config.getBoolean("require_permission_for_public", false);
-
-        // Warn if permission filtering is enabled but LuckPerms isn't available
-        if (requirePermissionForPublic && luckPerms == null) {
-            getLogger().warning("require_permission_for_public is enabled but LuckPerms is not installed!");
-            getLogger().warning("Permission filtering will fall back to online players only.");
-        }
     }
 
-    private void preloadLuckPermsUsers() {
-        if (luckPerms == null || !requirePermissionForPublic) {
+    // -------------------------------------------------------------------------
+    // Ghost data folder helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Returns the folder for a given world's ghost data, creating it if absent.
+     */
+    private File getWorldGhostFolder(String worldName) {
+        File folder = new File(ghostDataFolder, worldName);
+        folder.mkdirs();
+        return folder;
+    }
+
+    /**
+     * Returns the primary ghost file name for a world: ghostdata_<player>.yml
+     */
+    private File getPrimaryGhostFile(String worldName, String playerName) {
+        return new File(getWorldGhostFolder(worldName), "ghostdata_" + playerName + ".yml");
+    }
+
+    /**
+     * Scans the world ghost folder and returns the current primary ghost file
+     * (the file whose name starts with "ghostdata_" but has no leading number),
+     * or null if none exists.
+     */
+    private File findExistingPrimaryGhostFile(String worldName) {
+        File folder = getWorldGhostFolder(worldName);
+        File[] files = folder.listFiles();
+        if (files == null) return null;
+        for (File f : files) {
+            String name = f.getName();
+            // Primary file: ghostdata_<player>.yml  (no digit right after "ghostdata")
+            if (name.startsWith("ghostdata_") && name.endsWith(".yml")) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns the numbered history file ghostdata<N>_<player>.yml for the given index (1-based).
+     * Scans the folder to find whichever file currently holds that slot.
+     * Returns null if no file occupies that slot.
+     */
+    private File findHistoryGhostFile(String worldName, int index) {
+        File folder = getWorldGhostFolder(worldName);
+        File[] files = folder.listFiles();
+        if (files == null) return null;
+        String prefix = "ghostdata" + index + "_";
+        for (File f : files) {
+            if (f.getName().startsWith(prefix) && f.getName().endsWith(".yml")) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Builds the target filename for a history slot: ghostdata<N>_<player>.yml,
+     * preserving the player name already embedded in the source filename.
+     */
+    private File buildHistoryGhostFile(String worldName, File sourceFile, int newIndex) {
+        // Extract player name from current filename (ghostdata[N_]_<player>.yml)
+        String name = sourceFile.getName(); // e.g. "ghostdata_StorminJedi.yml" or "ghostdata1_StorminJedi.yml"
+        int underscorePos = name.indexOf('_');
+        String playerPart = name.substring(underscorePos); // "_StorminJedi.yml"
+        return new File(getWorldGhostFolder(worldName), "ghostdata" + newIndex + playerPart);
+    }
+
+    // -------------------------------------------------------------------------
+    // Legacy migration
+    // -------------------------------------------------------------------------
+
+    /**
+     * If a flat ghostdata.yml file exists in the plugin folder (old format), convert it
+     * to the new folder structure and delete the old file.
+     * Since there is no player name in the legacy format, files are saved as
+     * ghostdata_unknown.yml.
+     */
+    private void migrateLegacyGhostData() {
+        File legacyFile = new File(getDataFolder(), "ghostdata.yml");
+        if (!legacyFile.exists()) {
+            return; // Nothing to migrate
+        }
+
+        // If ghostdata is already a folder someone manually created, skip
+        if (ghostDataFolder.exists() && ghostDataFolder.isDirectory()) {
+            getLogger().warning("Both a legacy ghostdata.yml and a ghostdata/ folder exist. " +
+                    "Skipping auto-migration to avoid overwriting data. " +
+                    "Please manually remove or merge ghostdata.yml.");
             return;
         }
 
-        getLogger().info("Preloading LuckPerms user data for permission checks...");
+        getLogger().info("Detected legacy ghostdata.yml — migrating to new folder structure...");
 
-        // Collect all unique player names from high scores
-        Set<String> allPlayers = new HashSet<>();
-        for (Map<String, List<Long>> worldScores : worldHighScores.values()) {
-            allPlayers.addAll(worldScores.keySet());
-        }
+        FileConfiguration legacyConfig = YamlConfiguration.loadConfiguration(legacyFile);
+        ghostDataFolder.mkdirs();
 
-        if (allPlayers.isEmpty()) {
-            getLogger().info("No players to preload.");
-            return;
-        }
-
-        // Load all users asynchronously
-        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
-            int loaded = 0;
-            for (String playerName : allPlayers) {
-                try {
-                    UUID playerUUID = Bukkit.getOfflinePlayer(playerName).getUniqueId();
-
-                    // Load user if not already cached
-                    if (luckPerms.getUserManager().getUser(playerUUID) == null) {
-                        luckPerms.getUserManager().loadUser(playerUUID).join();
-                        loaded++;
-                    }
-                } catch (Exception e) {
-                    getLogger().warning("Failed to preload user " + playerName + ": " + e.getMessage());
-                }
+        for (String worldName : legacyConfig.getKeys(false)) {
+            String ghostDataString = legacyConfig.getString(worldName);
+            if (ghostDataString == null || ghostDataString.trim().isEmpty()) {
+                continue;
             }
 
-            getLogger().info("Preloaded " + loaded + " LuckPerms users for permission checks.");
-        });
-    }
+            // No player name available in legacy format — use "unknown"
+            File primaryFile = getPrimaryGhostFile(worldName, "unknown");
 
-    private void setupLuckPerms() {
-        if (getServer().getPluginManager().getPlugin("LuckPerms") != null) {
+            YamlConfiguration newConfig = new YamlConfiguration();
+            newConfig.set("ghost_data", ghostDataString);
             try {
-                var registration = getServer().getServicesManager().getRegistration(LuckPerms.class);
-                if (registration != null) {
-                    luckPerms = registration.getProvider();
-                    getLogger().info("LuckPerms found! Permission-based filtering enabled.");
-                }
-            } catch (Exception e) {
-                luckPerms = null;
-                getLogger().warning("Could not hook into LuckPerms: " + e.getMessage());
+                newConfig.save(primaryFile);
+                getLogger().info("  Migrated ghost data for world: " + worldName);
+            } catch (IOException e) {
+                getLogger().warning("  Failed to migrate ghost data for " + worldName + ": " + e.getMessage());
             }
+        }
+
+        // Rename legacy file to ghostdata.yml.bak so it is not re-processed
+        File backup = new File(getDataFolder(), "ghostdata.yml.bak");
+        if (legacyFile.renameTo(backup)) {
+            getLogger().info("Legacy ghostdata.yml renamed to ghostdata.yml.bak. Migration complete.");
         } else {
-            luckPerms = null;
-            getLogger().info("LuckPerms not found. Running without permission-based filtering.");
+            getLogger().warning("Could not rename legacy ghostdata.yml. Please delete it manually.");
         }
     }
 
-    private boolean hasPublicPermission(String playerName) {
-        if (!requirePermissionForPublic) {
-            return true;
-        }
+    // -------------------------------------------------------------------------
+    // Save ghost data (new format with history rotation)
+    // -------------------------------------------------------------------------
 
-        // Try online player first (works with or without LuckPerms)
-        Player onlinePlayer = Bukkit.getPlayer(playerName);
-        if (onlinePlayer != null) {
-            return onlinePlayer.hasPermission("glide.publicresults");
-        }
+    private void saveGhostData(String worldName, String playerName, List<Location> locations) {
+        File primaryFile = getPrimaryGhostFile(worldName, playerName);
 
-        // If LuckPerms is available, check offline player
-        if (luckPerms != null) {
-            try {
-                UUID playerUUID = Bukkit.getOfflinePlayer(playerName).getUniqueId();
-
-                // Try to get cached user first
-                User user = luckPerms.getUserManager().getUser(playerUUID);
-
-                // If user is not loaded, load them synchronously (blocking)
-                if (user == null) {
-                    user = luckPerms.getUserManager().loadUser(playerUUID).join();
-                }
-
-                if (user != null) {
-                    CachedPermissionData permissionData = user.getCachedData().getPermissionData();
-                    return permissionData.checkPermission("glide.publicresults").asBoolean();
-                }
-            } catch (Exception e) {
-                getLogger().warning("Error checking LuckPerms permission for " + playerName + ": " + e.getMessage());
+        // --- Rotate existing files ---
+        // Find the current highest occupied history slot
+        int highestIndex = 0;
+        for (int i = 1; i <= maxGhostHistory; i++) {
+            if (findHistoryGhostFile(worldName, i) != null) {
+                highestIndex = i;
             }
         }
 
-        // Fallback: if LuckPerms isn't available and player is offline,
-        // default to true (show everyone's scores)
-        return true;
+        // If a primary file already exists, push everything down by one slot
+        File existingPrimary = findExistingPrimaryGhostFile(worldName);
+        if (existingPrimary != null) {
+            // Delete the oldest history file if we are at the limit
+            if (highestIndex >= maxGhostHistory) {
+                File oldest = findHistoryGhostFile(worldName, maxGhostHistory);
+                if (oldest != null) {
+                    oldest.delete();
+                }
+                highestIndex = maxGhostHistory - 1;
+            }
+
+            // Shift ghostdata<N>_<player>.yml → ghostdata<N+1>_<player>.yml (highest first)
+            for (int i = highestIndex; i >= 1; i--) {
+                File src = findHistoryGhostFile(worldName, i);
+                if (src != null) {
+                    File dst = buildHistoryGhostFile(worldName, src, i + 1);
+                    src.renameTo(dst);
+                }
+            }
+
+            // Move current primary → ghostdata1_<player>.yml
+            File slot1 = buildHistoryGhostFile(worldName, existingPrimary, 1);
+            existingPrimary.renameTo(slot1);
+        }
+
+        // --- Write the new primary file ---
+        StringBuilder ghostDataBuilder = new StringBuilder();
+        for (Location loc : locations) {
+            ghostDataBuilder.append(String.format("%.2f %.2f %.2f\n",
+                    loc.getX(), loc.getY(), loc.getZ()));
+        }
+
+        YamlConfiguration newConfig = new YamlConfiguration();
+        newConfig.set("ghost_data", ghostDataBuilder.toString());
+        try {
+            newConfig.save(primaryFile);
+        } catch (IOException e) {
+            getLogger().warning("Failed to save ghost data for " + worldName + ": " + e.getMessage());
+        }
+
+        // Update in-memory ghost locations (always use the newest / primary record)
+        worldGhostLocations.put(worldName, new ArrayList<>(locations));
     }
+
+    // -------------------------------------------------------------------------
+    // Load ghost data (new folder format)
+    // -------------------------------------------------------------------------
+
+    private void loadAllGhostData() {
+        for (String worldName : config.getStringList("worlds")) {
+            loadGhostDataForWorld(worldName);
+        }
+    }
+
+    /**
+     * Loads the primary (most recent) ghost data file for the given world into memory.
+     */
+    private void loadGhostDataForWorld(String worldName) {
+        File primaryFile = findExistingPrimaryGhostFile(worldName);
+        if (primaryFile == null) {
+            return;
+        }
+
+        FileConfiguration wConfig = YamlConfiguration.loadConfiguration(primaryFile);
+        String ghostDataString = wConfig.getString("ghost_data");
+        if (ghostDataString == null || ghostDataString.trim().isEmpty()) {
+            return;
+        }
+
+        World bukkitWorld = Bukkit.getWorld(worldName);
+        if (bukkitWorld == null) {
+            return;
+        }
+
+        List<Location> locations = new ArrayList<>();
+        for (String line : ghostDataString.split("\n")) {
+            String[] coords = line.trim().split(" ");
+            if (coords.length >= 3) {
+                try {
+                    double x = Double.parseDouble(coords[0]);
+                    double y = Double.parseDouble(coords[1]);
+                    double z = Double.parseDouble(coords[2]);
+                    locations.add(new Location(bukkitWorld, x, y, z));
+                } catch (NumberFormatException e) {
+                    getLogger().warning("Invalid ghost data coordinate in world " + worldName + ": " + line);
+                }
+            }
+        }
+
+        worldGhostLocations.put(worldName, locations);
+    }
+
+    // -------------------------------------------------------------------------
+    // Particle / timer / highscore helpers (unchanged logic)
+    // -------------------------------------------------------------------------
 
     private void loadParticleSettings() {
-        // Get particle types from config with defaults
         String fillParticleName = config.getString("particle.fill", "DOLPHIN");
         String raceParticleName = config.getString("particle.race", "WAX_ON");
 
@@ -246,38 +372,10 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
     private void loadTimerSettings() {
         stopTimerSeconds = config.getInt("stop_timer", 900);
         stopGhostSeconds = config.getInt("stop_ghost", 250);
-    }
-
-    private void loadAllGhostData() {
-        for (String world : config.getStringList("worlds")) {
-            String ghostDataString = ghostData.getString(world);
-            if (ghostDataString != null) {
-                List<Location> locations = new ArrayList<>();
-                String[] locationStrings = ghostDataString.split("\n");
-
-                World bukkitWorld = Bukkit.getWorld(world);
-                if (bukkitWorld != null) {
-                    for (String locationString : locationStrings) {
-                        String[] coords = locationString.trim().split(" ");
-                        if (coords.length >= 3) {
-                            try {
-                                double x = Double.parseDouble(coords[0]);
-                                double y = Double.parseDouble(coords[1]);
-                                double z = Double.parseDouble(coords[2]);
-                                locations.add(new Location(bukkitWorld, x, y, z));
-                            } catch (NumberFormatException e) {
-                                getLogger().warning("Invalid ghost data coordinate in world " + world);
-                            }
-                        }
-                    }
-                }
-                worldGhostLocations.put(world, locations);
-            }
-        }
+        maxGhostHistory  = config.getInt("max_ghost_history", 10);
     }
 
     private void startGhostPositionUpdate() {
-        // Update current ghost position every 2 ticks
         Bukkit.getScheduler().runTaskTimer(this, () -> {
             for (Map.Entry<String, List<Location>> entry : worldGhostLocations.entrySet()) {
                 String worldName = entry.getKey();
@@ -290,20 +388,15 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
                                 playerStartTimes.containsKey(player.getUniqueId())) {
 
                             Location playerLoc = player.getLocation();
-
-                            // Calculate current ghost position index
                             long raceTime = System.currentTimeMillis() - playerStartTimes.get(player.getUniqueId());
-                            int currentIndex = (int) (raceTime / 100); // 2 ticks = 100ms
+                            int currentIndex = (int) (raceTime / 100);
 
-                            // Only show current ghost position if within valid range
                             if (currentIndex >= 0 && currentIndex < locations.size()) {
                                 Location ghostLoc = locations.get(currentIndex);
 
-                                // Only show if within view distance
                                 if (ghostLoc.getWorld().equals(playerLoc.getWorld()) &&
                                         ghostLoc.distance(playerLoc) <= VIEW_DISTANCE) {
 
-                                    // Spawn only the current position particle
                                     player.spawnParticle(raceParticle,
                                             ghostLoc.getX(), ghostLoc.getY(), ghostLoc.getZ(),
                                             1, 0, 0, 0, 0, null, true);
@@ -318,35 +411,28 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
 
     private void startGhostVisualizerTask() {
         ghostVisualizerTask = Bukkit.getScheduler().runTaskTimer(this, () -> {
-            // For each world with ghost data
             for (Map.Entry<String, List<Location>> entry : worldGhostLocations.entrySet()) {
                 String worldName = entry.getKey();
                 List<Location> locations = entry.getValue();
                 World world = Bukkit.getWorld(worldName);
 
                 if (world != null && !locations.isEmpty()) {
-                    // Get all players in this world who have the permission
                     for (Player player : world.getPlayers()) {
                         if (player.hasPermission("glidescoreboard.showghostdata")) {
                             Location playerLoc = player.getLocation();
 
-                            // Get the current ghost progress for this player if they're racing
                             int progressIndex = -1;
                             if (playerStartTimes.containsKey(player.getUniqueId())) {
                                 long raceTime = System.currentTimeMillis() - playerStartTimes.get(player.getUniqueId());
-                                // Convert race time to ticks (1 tick = 50ms)
-                                progressIndex = (int) (raceTime / 100); // 2 ticks = 100ms
+                                progressIndex = (int) (raceTime / 100);
                             }
 
-                            // Show particles for ghost trail
                             for (int i = 0; i < locations.size(); i++) {
                                 Location ghostLoc = locations.get(i);
 
-                                // Only show particles within VIEW_DISTANCE blocks
                                 if (ghostLoc.getWorld().equals(playerLoc.getWorld()) &&
                                         ghostLoc.distance(playerLoc) <= VIEW_DISTANCE) {
 
-                                    // Determine particle type based on ghost progress
                                     Particle particleType = (progressIndex >= i) ?
                                             raceParticle : fillParticle;
 
@@ -357,8 +443,12 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
                     }
                 }
             }
-        }, 0L, 5L); // Run every 5 ticks
+        }, 0L, 5L);
     }
+
+    // -------------------------------------------------------------------------
+    // Commands
+    // -------------------------------------------------------------------------
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
@@ -372,7 +462,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         }
 
         if (args.length == 0) {
-            sender.sendMessage(ChatColor.RED + "Usage: /glidescoreboard <add|remove|reload> [worldname]");
+            sender.sendMessage(ChatColor.RED + "Usage: /glidescoreboard <add|remove|reload|stoprace> [worldname|player]");
             return true;
         }
 
@@ -431,68 +521,11 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         saveConfig();
         loadHighScores();
 
-        // Start scoreboard for players in the newly added world
         for (Player player : world.getPlayers()) {
             startScoreboardUpdate(player);
         }
 
         sender.sendMessage(ChatColor.GREEN + "World '" + worldName + "' has been added to GlideScoreboard!");
-    }
-
-    private void recordGhostPosition(Player player) {
-        UUID playerUUID = player.getUniqueId();
-
-        // Check if permission is required and player doesn't have it
-        if (requirePermissionForPublic && !player.hasPermission("glide.publicresults")) {
-            return; // Don't record ghost data for players without permission
-        }
-
-        // Check if the player is currently racing
-        Long startTime = playerStartTimes.get(playerUUID);
-        if (startTime != null) {
-            long elapsedTimeSeconds = (System.currentTimeMillis() - startTime) / 1000;
-
-            // If the race time exceeds 150 seconds, clear ghost data
-            if (elapsedTimeSeconds > stopGhostSeconds) {
-                playerGhostData.remove(playerUUID);
-
-                // Send the message only once
-                if (!notifiedPlayers.contains(playerUUID)) {
-                    player.sendMessage(ChatColor.RED + "Race is longer than " + stopGhostSeconds + " seconds, no longer storing Ghost Data");
-                    notifiedPlayers.add(playerUUID); // Mark the player as notified
-                }
-                return;
-            }
-        }
-
-        // Record player's current location, adjusted 0.3 blocks above the origin
-        Location location = player.getLocation();
-        location.setY(location.getY() + 0.3);
-
-        playerGhostData.computeIfAbsent(playerUUID, k -> new ArrayList<>()).add(location);
-    }
-
-    private void saveGhostData(String worldName, List<Location> locations) {
-        StringBuilder ghostDataBuilder = new StringBuilder();
-
-        // Convert locations to string format
-        for (Location loc : locations) {
-            ghostDataBuilder.append(String.format("%.2f %.2f %.2f\n",
-                    loc.getX(), loc.getY(), loc.getZ()));
-        }
-
-        // Save to configuration
-        ghostData.set(worldName, ghostDataBuilder.toString());
-
-        // Update in-memory ghost locations
-        worldGhostLocations.put(worldName, new ArrayList<>(locations));
-
-        // Save the file
-        try {
-            ghostData.save(ghostDataFile);
-        } catch (IOException e) {
-            getLogger().warning("Failed to save ghost data: " + e.getMessage());
-        }
     }
 
     private void handleRemoveWorld(CommandSender sender, String worldName) {
@@ -504,11 +537,9 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
 
         worlds.remove(worldName);
         config.set("worlds", worlds);
-        config.set("highscores." + worldName, null);  // Remove highscores for this world
         saveConfig();
         loadHighScores();
 
-        // Stop scoreboards for players in the removed world
         World world = Bukkit.getWorld(worldName);
         if (world != null) {
             for (Player player : world.getPlayers()) {
@@ -529,8 +560,11 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         config = getConfig();
         loadHighScores();
         loadParticleSettings();
-        loadTimerSettings();
-        requirePermissionForPublic = config.getBoolean("require_permission_for_public", false);
+        loadTimerSettings(); // also reloads maxGhostHistory
+
+        // Reload ghost data from disk (picks up any manual edits to ghostdata files)
+        worldGhostLocations.clear();
+        loadAllGhostData();
 
         // Restart scoreboards for all applicable players
         for (Player player : Bukkit.getOnlinePlayers()) {
@@ -542,44 +576,240 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         sender.sendMessage(ChatColor.GREEN + "GlideScoreboard configuration reloaded!");
     }
 
-    @Override
-    public void onDisable() {
-        // Cancel ghost visualizer task
-        if (ghostVisualizerTask != null) {
-            ghostVisualizerTask.cancel();
+    // -------------------------------------------------------------------------
+    // Ghost recording
+    // -------------------------------------------------------------------------
+
+    private void recordGhostPosition(Player player) {
+        UUID playerUUID = player.getUniqueId();
+
+        Long startTime = playerStartTimes.get(playerUUID);
+        if (startTime != null) {
+            long elapsedTimeSeconds = (System.currentTimeMillis() - startTime) / 1000;
+
+            if (elapsedTimeSeconds > stopGhostSeconds) {
+                playerGhostData.remove(playerUUID);
+
+                if (!notifiedPlayers.contains(playerUUID)) {
+                    player.sendMessage(ChatColor.RED + "Race is longer than " + stopGhostSeconds + " seconds, no longer storing Ghost Data");
+                    notifiedPlayers.add(playerUUID);
+                }
+                return;
+            }
         }
+
+        Location location = player.getLocation();
+        location.setY(location.getY() + 0.3);
+
+        playerGhostData.computeIfAbsent(playerUUID, k -> new ArrayList<>()).add(location);
+    }
+
+    // -------------------------------------------------------------------------
+    // Race result processing
+    // -------------------------------------------------------------------------
+
+    private void processResult(Player player, String worldName, long timeTakenMillis) {
+        Map<String, List<Long>> worldScores = worldHighScores.computeIfAbsent(worldName, k -> new HashMap<>());
+        String playerName = player.getName();
+
+        List<Long> playerScores = worldScores.computeIfAbsent(playerName, k -> new ArrayList<>());
+
+        boolean isMapRecord = worldScores.values().stream()
+                .flatMap(List::stream)
+                .noneMatch(score -> score < timeTakenMillis);
+
+        if (isMapRecord) {
+            List<Location> ghostLocations = playerGhostData.get(player.getUniqueId());
+            if (ghostLocations != null) {
+                saveGhostData(worldName, playerName, ghostLocations);
+            }
+        }
+
+        playerGhostData.remove(player.getUniqueId());
+
+        List<Long> topFiveTimes = worldScores.values().stream()
+                .flatMap(List::stream)
+                .sorted()
+                .limit(5)
+                .collect(Collectors.toList());
+
+        boolean isTopFiveRecord = topFiveTimes.isEmpty() || timeTakenMillis < topFiveTimes.get(topFiveTimes.size() - 1);
+
+        if (playerScores.size() == 5 && timeTakenMillis >= playerScores.get(playerScores.size() - 1)) {
+            String subtitle = String.format("Finished in %.2f seconds", timeTakenMillis / 1000.0);
+            ChatColor subtitleColor = ChatColor.GREEN;
+            String unicodeImage = "\uE001  ";
+            player.sendTitle(unicodeImage, subtitleColor + subtitle, 10, 70, 20);
+            player.sendMessage(String.format("You completed the course in %.2f seconds!", timeTakenMillis / 1000.0));
+            return;
+        }
+
+        playerScores.add(timeTakenMillis);
+        Collections.sort(playerScores);
+
+        while (playerScores.size() > 5) {
+            playerScores.remove(playerScores.size() - 1);
+        }
+
+        boolean isNewPersonalBest = playerScores.get(0).equals(timeTakenMillis);
+
+        player.sendMessage(String.format("You completed the course in %.2f seconds!", timeTakenMillis / 1000.0));
+
+        String subtitle;
+        ChatColor subtitleColor;
+        if (isMapRecord) {
+            subtitle = "New Map Record!";
+            subtitleColor = ChatColor.GOLD;
+        } else if (isTopFiveRecord && isNewPersonalBest) {
+            subtitle = "New Top 5 Record!";
+            subtitleColor = ChatColor.YELLOW;
+        } else if (isNewPersonalBest) {
+            subtitle = "New Personal Best!";
+            subtitleColor = ChatColor.AQUA;
+        } else {
+            subtitle = String.format("Finished in %.2f seconds", timeTakenMillis / 1000.0);
+            subtitleColor = ChatColor.GREEN;
+        }
+
+        String unicodeImage = "\uE001  ";
+        player.sendTitle(unicodeImage, subtitleColor + subtitle, 10, 70, 20);
+
         saveHighScores();
-        playerScoreboardTasks.values().forEach(BukkitTask::cancel);
+
+        playerStartTimes.remove(player.getUniqueId());
+
+        playerGhostProgress.remove(player.getUniqueId());
+
+        notifiedPlayers.remove(player.getUniqueId());
+    }
+
+    // -------------------------------------------------------------------------
+    // High score persistence
+    // -------------------------------------------------------------------------
+
+    // -------------------------------------------------------------------------
+    // Highscores folder helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Returns the .yml file for a world's highscores inside the highscores/ folder.
+     */
+    private File getWorldHighScoreFile(String worldName) {
+        return new File(highscoresFolder, worldName + ".yml");
+    }
+
+    /**
+     * If highscores are still stored inside config.yml (old format), extract each world
+     * into its own highscores/<world>.yml file, back up config.yml to config.yml.bak,
+     * and strip the highscores section from the live config.yml.
+     */
+    private void migrateLegacyHighScores() {
+        ConfigurationSection legacySection = config.getConfigurationSection("highscores");
+        if (legacySection == null) {
+            return; // Nothing to migrate
+        }
+
+        // Check whether any world actually has player data worth migrating
+        boolean hasData = false;
+        for (String worldName : legacySection.getKeys(false)) {
+            ConfigurationSection playerSection =
+                    config.getConfigurationSection("highscores." + worldName + ".player");
+            if (playerSection != null && !playerSection.getKeys(false).isEmpty()) {
+                hasData = true;
+                break;
+            }
+        }
+
+        if (!hasData) {
+            return; // Only empty placeholder keys — nothing to migrate
+        }
+
+        getLogger().info("Detected legacy highscores in config.yml — migrating to highscores/ folder...");
+
+        // Write each world's scores to its own file
+        for (String worldName : legacySection.getKeys(false)) {
+            ConfigurationSection playerSection =
+                    config.getConfigurationSection("highscores." + worldName + ".player");
+            if (playerSection == null) {
+                continue;
+            }
+
+            YamlConfiguration worldConfig = new YamlConfiguration();
+            for (String playerName : playerSection.getKeys(false)) {
+                List<Long> scores = config.getLongList(
+                        "highscores." + worldName + ".player." + playerName);
+                worldConfig.set("player." + playerName, scores);
+            }
+
+            File worldFile = getWorldHighScoreFile(worldName);
+            try {
+                worldConfig.save(worldFile);
+                getLogger().info("  Migrated highscores for world: " + worldName);
+            } catch (IOException e) {
+                getLogger().warning("  Failed to migrate highscores for " + worldName + ": " + e.getMessage());
+            }
+        }
+
+        // Back up config.yml → config.yml.bak
+        File configFile   = new File(getDataFolder(), "config.yml");
+        File configBackup = new File(getDataFolder(), "config.yml.bak");
+        try {
+            java.nio.file.Files.copy(configFile.toPath(), configBackup.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            getLogger().info("config.yml backed up to config.yml.bak");
+        } catch (IOException e) {
+            getLogger().warning("Could not back up config.yml: " + e.getMessage());
+        }
+
+        // Remove highscores section from live config and save
+        config.set("highscores", null);
+        saveConfig();
+        getLogger().info("Highscores section removed from config.yml. Migration complete.");
     }
 
     private void loadHighScores() {
         worldHighScores.clear();
-        for (String world : config.getStringList("worlds")) {
+        for (String worldName : config.getStringList("worlds")) {
             Map<String, List<Long>> playerScores = new HashMap<>();
-            ConfigurationSection worldSection = config.getConfigurationSection("highscores." + world + ".player");
+            File worldFile = getWorldHighScoreFile(worldName);
 
-            if (worldSection != null) {
-                for (String playerName : worldSection.getKeys(false)) {
-                    List<Long> scores = worldSection.getLongList(playerName);
-                    playerScores.put(playerName, scores);
+            if (worldFile.exists()) {
+                FileConfiguration worldConfig = YamlConfiguration.loadConfiguration(worldFile);
+                ConfigurationSection playerSection = worldConfig.getConfigurationSection("player");
+                if (playerSection != null) {
+                    for (String playerName : playerSection.getKeys(false)) {
+                        List<Long> scores = worldConfig.getLongList("player." + playerName);
+                        playerScores.put(playerName, scores);
+                    }
                 }
             }
 
-            worldHighScores.put(world, playerScores);
+            worldHighScores.put(worldName, playerScores);
         }
     }
 
     private void saveHighScores() {
         for (Map.Entry<String, Map<String, List<Long>>> worldEntry : worldHighScores.entrySet()) {
-            String world = worldEntry.getKey();
+            String worldName = worldEntry.getKey();
             Map<String, List<Long>> playerScores = worldEntry.getValue();
 
+            YamlConfiguration worldConfig = new YamlConfiguration();
             for (Map.Entry<String, List<Long>> playerEntry : playerScores.entrySet()) {
-                config.set("highscores." + world + ".player." + playerEntry.getKey(), playerEntry.getValue());
+                worldConfig.set("player." + playerEntry.getKey(), playerEntry.getValue());
+            }
+
+            File worldFile = getWorldHighScoreFile(worldName);
+            try {
+                worldConfig.save(worldFile);
+            } catch (IOException e) {
+                getLogger().warning("Failed to save highscores for " + worldName + ": " + e.getMessage());
             }
         }
-        saveConfig();
     }
+
+    // -------------------------------------------------------------------------
+    // Event handlers
+    // -------------------------------------------------------------------------
 
     @EventHandler
     public void onPlayerMove(PlayerMoveEvent event) {
@@ -599,19 +829,16 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
                 int lightLevel = levelledBlock.getLevel();
 
                 if (lightLevel == 0 && !playerStartTimes.containsKey(player.getUniqueId())) {
-                    // Start the timer - round DOWN to nearest tick
                     long currentTime = System.currentTimeMillis();
                     long roundedStartTime = (currentTime / 50) * 50;
                     playerStartTimes.put(player.getUniqueId(), roundedStartTime);
                     playerGhostProgress.put(player.getUniqueId(), 0);
                     player.sendMessage("Course started!");
                 } else if (lightLevel == 15) {
-                    // End the timer and process the result
                     Long startTime = playerStartTimes.remove(player.getUniqueId());
                     playerGhostProgress.remove(player.getUniqueId());
                     notifiedPlayers.remove(player.getUniqueId());
                     if (startTime != null) {
-                        // Round DOWN end time to nearest tick
                         long currentEndTime = System.currentTimeMillis();
                         long roundedEndTime = (currentEndTime / 50) * 50;
                         long timeTakenMillis = roundedEndTime - startTime;
@@ -621,7 +848,6 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             }
         }
 
-        // Add logic to handle races exceeding 900 seconds
         Long startTime = playerStartTimes.get(player.getUniqueId());
         if (startTime != null) {
             long elapsedTimeSeconds = (System.currentTimeMillis() - startTime) / 1000;
@@ -641,7 +867,6 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         Player player = event.getPlayer();
         String worldName = player.getWorld().getName();
 
-        // Only modify scoreboard if in configured world
         if (config.getStringList("worlds").contains(worldName) ||
                 config.getStringList("lobby").contains(worldName)) {
             startScoreboardUpdate(player);
@@ -656,7 +881,6 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         playerGhostData.remove(player.getUniqueId());
         notifiedPlayers.remove(player.getUniqueId());
 
-        // Restore main scoreboard before player quits
         player.setScoreboard(Bukkit.getScoreboardManager().getMainScoreboard());
         stopScoreboardUpdate(player);
     }
@@ -671,128 +895,24 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         notifiedPlayers.remove(player.getUniqueId());
         stopScoreboardUpdate(player);
 
-        // Check if the new world is in our config
         if (config.getStringList("worlds").contains(newWorldName) ||
                 config.getStringList("lobby").contains(newWorldName)) {
             startScoreboardUpdate(player);
         } else {
-            // If not in our worlds, restore their original scoreboard
             player.setScoreboard(Bukkit.getScoreboardManager().getMainScoreboard());
         }
     }
 
-    private void processResult(Player player, String worldName, long timeTakenMillis) {
-        Map<String, List<Long>> worldScores = worldHighScores.computeIfAbsent(worldName, k -> new HashMap<>());
-        String playerName = player.getName();
-        boolean hasPublicPermission = hasPublicPermission(playerName); // Use helper method
-
-        // Get or create player's score list
-        List<Long> playerScores = worldScores.computeIfAbsent(playerName, k -> new ArrayList<>());
-
-        // Check if this is the fastest time ever for this world (only among players with permission if required)
-        boolean isMapRecord = false;
-        if (hasPublicPermission) {
-            isMapRecord = worldScores.entrySet().stream()
-                    .filter(entry -> hasPublicPermission(entry.getKey()))
-                    .flatMap(entry -> entry.getValue().stream())
-                    .noneMatch(score -> score < timeTakenMillis);
-
-            if (isMapRecord) {
-                List<Location> ghostLocations = playerGhostData.get(player.getUniqueId());
-                if (ghostLocations != null) {
-                    saveGhostData(worldName, ghostLocations);
-                }
-            }
-        }
-
-        // Clear ghost data for this player
-        playerGhostData.remove(player.getUniqueId());
-
-        // Find the top 5 times (only among players with permission if required)
-        List<Long> topFiveTimes;
-        if (requirePermissionForPublic) {
-            topFiveTimes = worldScores.entrySet().stream()
-                    .filter(entry -> hasPublicPermission(entry.getKey())) // Use helper method
-                    .flatMap(entry -> entry.getValue().stream())
-                    .sorted()
-                    .limit(5)
-                    .collect(Collectors.toList());
-        } else {
-            topFiveTimes = worldScores.values().stream()
-                    .flatMap(List::stream)
-                    .sorted()
-                    .limit(5)
-                    .collect(Collectors.toList());
-        }
-
-        // Check if this time is a top 5 record
-        boolean isTopFiveRecord = hasPublicPermission &&
-                (topFiveTimes.isEmpty() || timeTakenMillis < topFiveTimes.get(topFiveTimes.size() - 1));
-
-        // If this time is slower than the 5th best time, don't add it (only for players with permission)
-        if (hasPublicPermission && playerScores.size() == 5 && timeTakenMillis >= playerScores.get(playerScores.size() - 1)) {
-            String subtitle = String.format("Finished in %.2f seconds", timeTakenMillis / 1000.0);
-            ChatColor subtitleColor = ChatColor.GREEN;
-            String unicodeImage = "\uE001  ";
-            player.sendTitle(unicodeImage, subtitleColor + subtitle, 10, 70, 20);
-            player.sendMessage(String.format("You completed the course in %.2f seconds!", timeTakenMillis / 1000.0));
-            return;
-        }
-
-        // Add the new time (always add for personal tracking)
-        playerScores.add(timeTakenMillis);
-
-        // Sort the scores
-        Collections.sort(playerScores);
-
-        // Keep only the top 5
-        while (playerScores.size() > 5) {
-            playerScores.remove(playerScores.size() - 1);
-        }
-
-        // Check if this is a record
-        boolean isNewPersonalBest = playerScores.get(0).equals(timeTakenMillis);
-
-        // Display results
-        player.sendMessage(String.format("You completed the course in %.2f seconds!", timeTakenMillis / 1000.0));
-
-        // Title and subtitle logic
-        String subtitle;
-        ChatColor subtitleColor;
-        if (isMapRecord && hasPublicPermission) {
-            subtitle = "New Map Record!";
-            subtitleColor = ChatColor.GOLD;
-        } else if (isTopFiveRecord && isNewPersonalBest && hasPublicPermission) {
-            subtitle = "New Top 5 Record!";
-            subtitleColor = ChatColor.YELLOW;
-        } else if (isNewPersonalBest) {
-            subtitle = "New Personal Best!";
-            subtitleColor = ChatColor.AQUA;
-        } else {
-            subtitle = String.format("Finished in %.2f seconds", timeTakenMillis / 1000.0);
-            subtitleColor = ChatColor.GREEN;
-        }
-
-        String unicodeImage = "\uE001  ";
-        player.sendTitle(unicodeImage, subtitleColor + subtitle, 10, 70, 20);
-
-        // Only save if player has permission (for public leaderboard)
-        if (hasPublicPermission) {
-            saveHighScores();
-        }
-
-        playerStartTimes.remove(player.getUniqueId());
-        playerGhostProgress.remove(player.getUniqueId());
-        notifiedPlayers.remove(player.getUniqueId());
-    }
+    // -------------------------------------------------------------------------
+    // Scoreboard helpers
+    // -------------------------------------------------------------------------
 
     private void startScoreboardUpdate(Player player) {
-        stopScoreboardUpdate(player);  // Ensure any existing task is cancelled
+        stopScoreboardUpdate(player);
 
         String worldName = player.getWorld().getName();
         if (config.getStringList("worlds").contains(worldName) ||
                 config.getStringList("lobby").contains(worldName)) {
-            // Create a new scoreboard for this player in our world
             ScoreboardManager manager = Bukkit.getScoreboardManager();
             Scoreboard board = manager.getNewScoreboard();
             player.setScoreboard(board);
@@ -815,7 +935,6 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         }
 
         String worldName = player.getWorld().getName();
-        // Only reset scoreboard if player is leaving a configured world
         if (config.getStringList("worlds").contains(worldName) ||
                 config.getStringList("lobby").contains(worldName)) {
             player.setScoreboard(Bukkit.getScoreboardManager().getMainScoreboard());
@@ -825,122 +944,78 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
     private void updateScoreboard(Player player) {
         String worldName = player.getWorld().getName();
 
-        // Lobby scoreboard
         if (worldName.equals(lobbyWorld)) {
             updateLobbyScoreboard(player);
             return;
         }
 
         Map<String, List<Long>> worldScores = worldHighScores.get(worldName);
-        if (worldScores == null) return;
-
-        // Get or create scoreboard
-        Scoreboard board = player.getScoreboard();
-        if (board == Bukkit.getScoreboardManager().getMainScoreboard()) {
-            board = Bukkit.getScoreboardManager().getNewScoreboard();
-            player.setScoreboard(board);
+        if (worldScores == null) {
+            return;
         }
 
-        // Get/create objective
-        Objective objective = board.getObjective("highscores");
-        if (objective == null) {
-            objective = board.registerNewObjective("highscores", "dummy", ChatColor.GOLD + "High Scores");
-            objective.setDisplaySlot(DisplaySlot.SIDEBAR);
-        }
+        ScoreboardManager manager = Bukkit.getScoreboardManager();
+        Scoreboard board = manager.getNewScoreboard();
+        Objective objective = board.registerNewObjective("highscores", "dummy", ChatColor.GOLD + "High Scores");
+        objective.setDisplaySlot(DisplaySlot.SIDEBAR);
 
-        // Track active entries so we only remove unused ones
-        Set<String> newEntries = new HashSet<>();
+        List<Map.Entry<String, List<Long>>> sortedPlayers = worldScores.entrySet().stream()
+                .sorted((a, b) -> Long.compare(
+                        a.getValue().isEmpty() ? Long.MAX_VALUE : a.getValue().get(0),
+                        b.getValue().isEmpty() ? Long.MAX_VALUE : b.getValue().get(0)
+                ))
+                .limit(5)
+                .collect(Collectors.toList());
 
-        int scoreValue = 8;
-
-        // --- TIMER FIRST (must claim slot 8) ---
-        Long startTime = playerStartTimes.get(player.getUniqueId());
-        String timeEntry;
-        if (startTime != null) {
-            long currentTimeMillis = System.currentTimeMillis() - startTime;
-            timeEntry = String.format(ChatColor.GREEN + "Current: %.1f", currentTimeMillis / 1000.0);
-        } else {
-            timeEntry = ChatColor.YELLOW + "Not started";
-        }
-
-        objective.getScore(timeEntry).setScore(scoreValue--);
-        newEntries.add(timeEntry);
-
-        // --- Top 5 ---
-        List<Map.Entry<String, List<Long>>> sortedPlayers =
-                (requirePermissionForPublic ?
-                        worldScores.entrySet().stream().filter(e -> hasPublicPermission(e.getKey()))
-                        : worldScores.entrySet().stream())
-                        .sorted((a, b) -> Long.compare(
-                                a.getValue().isEmpty() ? Long.MAX_VALUE : a.getValue().get(0),
-                                b.getValue().isEmpty() ? Long.MAX_VALUE : b.getValue().get(0)
-                        ))
-                        .limit(5)
-                        .collect(Collectors.toList());
-
+        int scoreValue = 7;
         for (Map.Entry<String, List<Long>> entry : sortedPlayers) {
             if (!entry.getValue().isEmpty()) {
-                String display = String.format("%.2f %s",
-                        entry.getValue().get(0) / 1000.0,
-                        entry.getKey());
-                objective.getScore(display).setScore(scoreValue);
-                newEntries.add(display);
+                String displayName = String.format("%.2f %s", entry.getValue().get(0) / 1000.0, entry.getKey());
+                Score scoreEntry = objective.getScore(displayName);
+                scoreEntry.setScore(scoreValue);
                 scoreValue--;
             }
         }
 
-        // --- Personal Records ---
-        List<Long> playerScores = worldScores.get(player.getName());
+        String playerName = player.getName();
+        List<Long> playerScores = worldScores.get(playerName);
         if (playerScores != null && !playerScores.isEmpty()) {
+            Score blankLine = objective.getScore(" ");
+            blankLine.setScore(scoreValue--);
 
-            // blank line
-            String blank = " ";
-            objective.getScore(blank).setScore(scoreValue--);
-            newEntries.add(blank);
+            Score personalRecordsTitle = objective.getScore(ChatColor.GREEN + "Personal Records:");
+            personalRecordsTitle.setScore(scoreValue--);
 
-            String title = ChatColor.GREEN + "Personal Records:";
-            objective.getScore(title).setScore(scoreValue--);
-            newEntries.add(title);
-
-            for (Long s : playerScores) {
-                String personal = String.format("%.2f", s / 1000.0) + ChatColor.RESET;
-                objective.getScore(personal).setScore(scoreValue--);
-                newEntries.add(personal);
+            for (Long score : playerScores) {
+                String personalScore = String.format("%.2f", score / 1000.0);
+                Score personalScoreEntry = objective.getScore(personalScore);
+                personalScoreEntry.setScore(scoreValue--);
             }
         }
 
-        // --- Remove Only Unused Entries (NO FLICKER) ---
-        for (String old : new HashSet<>(board.getEntries())) {
-            if (!newEntries.contains(old)) {
-                board.resetScores(old);
-            }
+        Long startTime = playerStartTimes.get(player.getUniqueId());
+        if (startTime != null) {
+            long currentTimeMillis = System.currentTimeMillis() - startTime;
+            String timeDisplay = String.format(ChatColor.GREEN + "Current: %.1f", currentTimeMillis / 1000.0);
+            Score currentTimeScore = objective.getScore(timeDisplay);
+            currentTimeScore.setScore(8);
+        } else {
+            Score notStartedScore = objective.getScore(ChatColor.YELLOW + "Not started");
+            notStartedScore.setScore(8);
         }
+
+        player.setScoreboard(board);
     }
 
-
     private void updateLobbyScoreboard(Player player) {
-        // Check if the player is in a lobby world
         if (!config.getStringList("lobby").contains(player.getWorld().getName())) {
             return;
         }
 
-        // Get or create scoreboard and objective
-        Scoreboard board = player.getScoreboard();
-        if (board == Bukkit.getScoreboardManager().getMainScoreboard()) {
-            board = Bukkit.getScoreboardManager().getNewScoreboard();
-            player.setScoreboard(board);
-        }
-
-        Objective objective = board.getObjective("worldrecords");
-        if (objective == null) {
-            objective = board.registerNewObjective("worldrecords", "dummy", ChatColor.GOLD + "Records");
-            objective.setDisplaySlot(DisplaySlot.SIDEBAR);
-        }
-
-        // Clear all existing scores
-        for (String entry : board.getEntries()) {
-            board.resetScores(entry);
-        }
+        ScoreboardManager manager = Bukkit.getScoreboardManager();
+        Scoreboard board = manager.getNewScoreboard();
+        Objective objective = board.registerNewObjective("worldrecords", "dummy", ChatColor.GOLD + "Records");
+        objective.setDisplaySlot(DisplaySlot.SIDEBAR);
 
         int scoreValue = 7;
         for (String world : config.getStringList("worlds")) {
@@ -949,18 +1024,9 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
                 continue;
             }
 
-            // Find top record for this world (filtered by permission if required)
-            Optional<Map.Entry<String, List<Long>>> topRecord;
-            if (requirePermissionForPublic) {
-                topRecord = worldScores.entrySet().stream()
-                        .filter(entry -> !entry.getValue().isEmpty())
-                        .filter(entry -> hasPublicPermission(entry.getKey()))
-                        .min(Comparator.comparingLong(entry -> entry.getValue().get(0)));
-            } else {
-                topRecord = worldScores.entrySet().stream()
-                        .filter(entry -> !entry.getValue().isEmpty())
-                        .min(Comparator.comparingLong(entry -> entry.getValue().get(0)));
-            }
+            Optional<Map.Entry<String, List<Long>>> topRecord = worldScores.entrySet().stream()
+                    .filter(entry -> !entry.getValue().isEmpty())
+                    .min(Comparator.comparingLong(entry -> entry.getValue().get(0)));
 
             if (topRecord.isPresent()) {
                 String worldName = world.replace("glide_", "").replace("_", " ");
@@ -973,7 +1039,13 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
                 scoreEntry.setScore(scoreValue--);
             }
         }
+
+        player.setScoreboard(board);
     }
+
+    // -------------------------------------------------------------------------
+    // Stop race command helper
+    // -------------------------------------------------------------------------
 
     private void handleStopRace(CommandSender sender, String playerName) {
         Player targetPlayer = Bukkit.getPlayer(playerName);
@@ -989,23 +1061,34 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             return;
         }
 
-        // Remove the player's timer
         playerStartTimes.remove(playerUUID);
-
         playerGhostProgress.remove(playerUUID);
-
         notifiedPlayers.remove(playerUUID);
-
         playerGhostData.remove(playerUUID);
 
-        // Update their scoreboard
         updateScoreboard(targetPlayer);
-
     }
+
+    // -------------------------------------------------------------------------
+    // Plugin lifecycle
+    // -------------------------------------------------------------------------
+
+    @Override
+    public void onDisable() {
+        if (ghostVisualizerTask != null) {
+            ghostVisualizerTask.cancel();
+        }
+        saveHighScores();
+        playerScoreboardTasks.values().forEach(BukkitTask::cancel);
+    }
+
+    // -------------------------------------------------------------------------
+    // Utility
+    // -------------------------------------------------------------------------
 
     private static class PlayerScore implements Comparable<PlayerScore> {
         String playerName;
-        long time;  // Time in nanoseconds
+        long time;
 
         PlayerScore(String playerName, long time) {
             this.playerName = playerName;
