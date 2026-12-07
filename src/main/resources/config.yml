@@ -19,3 +19,29 @@ max_ghost_history: 10
 particle:
   fill: DOLPHIN
   race: WAX_ON
+
+# ---- Race timing -------------------------------------------------------------------------
+# Races are timed from the moment a player crosses the START LINE plane to the moment they cross
+# the FINISH LINE plane (set in-game with /glidescoreboard startline and /glidescoreboard finishline).
+# The exact crossing moment is interpolated between server ticks. Light block 0 / 15 only
+# tag/untag the racer. If a world has no start+finish line set, it falls back to timing from light 0 to 15.
+
+# How many decimal places of a second are STORED for each time (0-6). Extra digits are dropped, never rounded up.
+time_digits_kept: 5
+
+# How many decimal places of a second are SHOWN (scoreboard, chat, title) (0-6). Dropped, never rounded up.
+time_digits_displayed: 3
+
+# If true, the final time is also rounded DOWN to a whole tick (0.05s), turning off sub-tick precision.
+round_result_to_tick: false
+
+# How far (in blocks) a start/finish line extends up/down and left/right from the block it was set on.
+# This is only the DEFAULT for newly set lines. Each line's size is saved per world and can be changed
+# with /glidescoreboard size <start|finish> <size>.
+line_half_size: 25
+
+# How long (seconds) /glidescoreboard showline keeps drawing particles.
+showline_seconds: 15
+
+# Set to true to require glide.publicresults permission for public leaderboards and ghost data
+require_permission_for_public: false

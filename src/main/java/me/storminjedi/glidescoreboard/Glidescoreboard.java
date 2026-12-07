@@ -1,10 +1,14 @@
 package me.storminjedi.glidescoreboard;
 
+import me.storminjedi.glidescoreboard.RaceTiming.Plane;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
+import org.bukkit.Color;
+import org.bukkit.FluidCollisionMode;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Levelled;
 import org.bukkit.command.Command;
@@ -22,6 +26,8 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.scoreboard.*;
+import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.util.RayTraceResult;
 import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.Particle;
 
@@ -55,6 +61,30 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
     private Particle fillParticle;
     private Particle raceParticle;
 
+    // --- Sub-tick timing -------------------------------------------------------------------
+    /** Server tick counter, bumped once per tick. All timing is based on this, never on wall-clock ms. */
+    private long currentTick = 0;
+    /** Per-racing-player timing state (only exists while the player is tagged as racing). */
+    private Map<UUID, RaceClock> raceClocks = new HashMap<>();
+    /** Start / finish planes by world name. */
+    private final Map<String, Plane> startLines = new HashMap<>();
+    private final Map<String, Plane> finishLines = new HashMap<>();
+    private File linesFile;
+    private int timeDigitsKept = 5;       // decimals of a second that are stored
+    private int timeDigitsDisplayed = 3;  // decimals of a second that are shown
+    private boolean roundResultToTick = false;
+    private double lineHalfSize = 25.0;
+    private int showLineSeconds = 15;
+
+    // --- Optional "public results" permission ----------------------------------------------
+    private static final String PUBLIC_RESULTS_PERMISSION = "glide.publicresults";
+    private boolean requirePermissionForPublic = false;
+    /** Names of players who, the last time we looked, did NOT have glide.publicresults. Tracked even while the option is off. */
+    private final Set<String> hiddenPlayers = new HashSet<>();
+    /** Players tagged as racing while lacking the permission (no ghost is recorded for their run). */
+    private final Set<UUID> noPublicRun = new HashSet<>();
+    private File publicFlagsFile;
+
     @Override
     public void onEnable() {
         saveDefaultConfig();
@@ -67,6 +97,13 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
 
         loadParticleSettings();
         loadTimerSettings();
+
+        // Tick counter: the time base for all race timing
+        Bukkit.getScheduler().runTaskTimer(this, () -> currentTick++, 0L, 1L);
+
+        // Start / finish lines
+        linesFile = new File(getDataFolder(), "lines.yml");
+        loadLines();
 
         // Load lobby world
         List<String> lobbyWorlds = config.getStringList("lobby");
@@ -108,6 +145,12 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
 
         // Load all ghost data
         loadAllGhostData();
+
+        // Who has glide.publicresults? Remembered across restarts so offline players can be filtered.
+        publicFlagsFile = new File(getDataFolder(), "publicresults.yml");
+        loadHiddenPlayers();
+        refreshPublicFlags();
+        Bukkit.getScheduler().runTaskTimer(this, this::refreshPublicFlags, 100L, 100L);
 
         // Start ghost visualization task
         startGhostVisualizerTask();
@@ -317,7 +360,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
      * Loads the primary (most recent) ghost data file for the given world into memory.
      */
     private void loadGhostDataForWorld(String worldName) {
-        File primaryFile = findExistingPrimaryGhostFile(worldName);
+        File primaryFile = findBestVisibleGhostFile(worldName);
         if (primaryFile == null) {
             return;
         }
@@ -373,6 +416,12 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         stopTimerSeconds = config.getInt("stop_timer", 900);
         stopGhostSeconds = config.getInt("stop_ghost", 250);
         maxGhostHistory  = config.getInt("max_ghost_history", 10);
+        timeDigitsKept = RaceTiming.clampDigits(config.getInt("time_digits_kept", 5));
+        timeDigitsDisplayed = RaceTiming.clampDigits(config.getInt("time_digits_displayed", 3));
+        roundResultToTick = config.getBoolean("round_result_to_tick", false);
+        lineHalfSize = Math.max(1.0, config.getDouble("line_half_size", 25.0));
+        showLineSeconds = Math.max(1, config.getInt("showline_seconds", 15));
+        requirePermissionForPublic = config.getBoolean("require_permission_for_public", false);
     }
 
     private void startGhostPositionUpdate() {
@@ -462,7 +511,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         }
 
         if (args.length == 0) {
-            sender.sendMessage(ChatColor.RED + "Usage: /glidescoreboard <add|remove|reload|stoprace> [worldname|player]");
+            sender.sendMessage(ChatColor.RED + "Usage: /glidescoreboard <add|remove|reload|stoprace|startline|finishline|showline|size> [worldname|player]");
             return true;
         }
 
@@ -495,8 +544,24 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
                 handleStopRace(sender, args[1]);
                 break;
 
+            case "startline":
+                handleSetLine(sender, true);
+                break;
+
+            case "finishline":
+                handleSetLine(sender, false);
+                break;
+
+            case "showline":
+                handleShowLine(sender, args.length >= 2 ? args[1] : null);
+                break;
+
+            case "size":
+                handleSetLineSize(sender, args.length >= 2 ? args[1] : null, args.length >= 3 ? args[2] : null);
+                break;
+
             default:
-                sender.sendMessage(ChatColor.RED + "Unknown command. Use add, remove, reload, or stoprace.");
+                sender.sendMessage(ChatColor.RED + "Unknown command. Use add, remove, reload, stoprace, startline, finishline, showline, or size.");
                 return true;
         }
 
@@ -560,7 +625,8 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         config = getConfig();
         loadHighScores();
         loadParticleSettings();
-        loadTimerSettings(); // also reloads maxGhostHistory
+        loadTimerSettings(); // also reloads maxGhostHistory + time settings
+        loadLines();
 
         // Reload ghost data from disk (picks up any manual edits to ghostdata files)
         worldGhostLocations.clear();
@@ -582,6 +648,11 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
 
     private void recordGhostPosition(Player player) {
         UUID playerUUID = player.getUniqueId();
+
+        // Players without glide.publicresults (when required) don't get ghost data recorded
+        if (noPublicRun.contains(playerUUID)) {
+            return;
+        }
 
         Long startTime = playerStartTimes.get(playerUUID);
         if (startTime != null) {
@@ -608,15 +679,20 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
     // Race result processing
     // -------------------------------------------------------------------------
 
-    private void processResult(Player player, String worldName, long timeTakenMillis) {
+    private void processResult(Player player, String worldName, long timeTakenMicros, boolean publicRun) {
         Map<String, List<Long>> worldScores = worldHighScores.computeIfAbsent(worldName, k -> new HashMap<>());
         String playerName = player.getName();
 
         List<Long> playerScores = worldScores.computeIfAbsent(playerName, k -> new ArrayList<>());
 
-        boolean isMapRecord = worldScores.values().stream()
-                .flatMap(List::stream)
-                .noneMatch(score -> score < timeTakenMillis);
+        // Only scores that count publicly are compared against: a hidden player's time must never stop
+        // anyone else from setting a record, and a hidden player can't set one themselves.
+        List<Long> publicTimes = worldScores.entrySet().stream()
+                .filter(e -> e.getKey().equals(playerName) ? publicRun : isScoreVisible(e.getKey()))
+                .flatMap(e -> e.getValue().stream())
+                .collect(Collectors.toList());
+
+        boolean isMapRecord = publicRun && publicTimes.stream().noneMatch(score -> score < timeTakenMicros);
 
         if (isMapRecord) {
             List<Location> ghostLocations = playerGhostData.get(player.getUniqueId());
@@ -627,33 +703,33 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
 
         playerGhostData.remove(player.getUniqueId());
 
-        List<Long> topFiveTimes = worldScores.values().stream()
-                .flatMap(List::stream)
+        List<Long> topFiveTimes = publicTimes.stream()
                 .sorted()
                 .limit(5)
                 .collect(Collectors.toList());
 
-        boolean isTopFiveRecord = topFiveTimes.isEmpty() || timeTakenMillis < topFiveTimes.get(topFiveTimes.size() - 1);
+        boolean isTopFiveRecord = publicRun
+                && (topFiveTimes.isEmpty() || timeTakenMicros < topFiveTimes.get(topFiveTimes.size() - 1));
 
-        if (playerScores.size() == 5 && timeTakenMillis >= playerScores.get(playerScores.size() - 1)) {
-            String subtitle = String.format("Finished in %.2f seconds", timeTakenMillis / 1000.0);
+        if (playerScores.size() == 5 && timeTakenMicros >= playerScores.get(playerScores.size() - 1)) {
+            String subtitle = "Finished in " + formatTime(timeTakenMicros) + " seconds";
             ChatColor subtitleColor = ChatColor.GREEN;
             String unicodeImage = "\uE001  ";
             player.sendTitle(unicodeImage, subtitleColor + subtitle, 10, 70, 20);
-            player.sendMessage(String.format("You completed the course in %.2f seconds!", timeTakenMillis / 1000.0));
+            player.sendMessage("You completed the course in " + formatTime(timeTakenMicros) + " seconds!");
             return;
         }
 
-        playerScores.add(timeTakenMillis);
+        playerScores.add(timeTakenMicros);
         Collections.sort(playerScores);
 
         while (playerScores.size() > 5) {
             playerScores.remove(playerScores.size() - 1);
         }
 
-        boolean isNewPersonalBest = playerScores.get(0).equals(timeTakenMillis);
+        boolean isNewPersonalBest = playerScores.get(0).equals(timeTakenMicros);
 
-        player.sendMessage(String.format("You completed the course in %.2f seconds!", timeTakenMillis / 1000.0));
+        player.sendMessage("You completed the course in " + formatTime(timeTakenMicros) + " seconds!");
 
         String subtitle;
         ChatColor subtitleColor;
@@ -667,7 +743,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             subtitle = "New Personal Best!";
             subtitleColor = ChatColor.AQUA;
         } else {
-            subtitle = String.format("Finished in %.2f seconds", timeTakenMillis / 1000.0);
+            subtitle = "Finished in " + formatTime(timeTakenMicros) + " seconds";
             subtitleColor = ChatColor.GREEN;
         }
 
@@ -676,7 +752,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
 
         saveHighScores();
 
-        playerStartTimes.remove(player.getUniqueId());
+        clearRace(player.getUniqueId());
 
         playerGhostProgress.remove(player.getUniqueId());
 
@@ -776,9 +852,15 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             if (worldFile.exists()) {
                 FileConfiguration worldConfig = YamlConfiguration.loadConfiguration(worldFile);
                 ConfigurationSection playerSection = worldConfig.getConfigurationSection("player");
+                // Files from older versions store milliseconds and have no "time_unit" key.
+                // Scores are now held in microseconds so sub-tick times keep their precision.
+                long unitMultiplier = "microseconds".equals(worldConfig.getString("time_unit")) ? 1L : 1000L;
                 if (playerSection != null) {
                     for (String playerName : playerSection.getKeys(false)) {
-                        List<Long> scores = worldConfig.getLongList("player." + playerName);
+                        List<Long> scores = new ArrayList<>();
+                        for (Long raw : worldConfig.getLongList("player." + playerName)) {
+                            scores.add(raw * unitMultiplier);
+                        }
                         playerScores.put(playerName, scores);
                     }
                 }
@@ -794,6 +876,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             Map<String, List<Long>> playerScores = worldEntry.getValue();
 
             YamlConfiguration worldConfig = new YamlConfiguration();
+            worldConfig.set("time_unit", "microseconds");
             for (Map.Entry<String, List<Long>> playerEntry : playerScores.entrySet()) {
                 worldConfig.set("player." + playerEntry.getKey(), playerEntry.getValue());
             }
@@ -821,31 +904,70 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             return;
         }
 
-        Block block = player.getLocation().getBlock();
+        Location from = event.getFrom();
+        Location to = event.getTo();
+        if (to == null) {
+            return;
+        }
+        UUID uuid = player.getUniqueId();
+
+        // Which light block (if any) is the player in? Use where they are NOW (the "to" position).
+        int lightLevel = -1;
+        Block block = to.getBlock();
         if (block.getType() == Material.LIGHT) {
             BlockData blockData = block.getBlockData();
             if (blockData instanceof Levelled) {
-                Levelled levelledBlock = (Levelled) blockData;
-                int lightLevel = levelledBlock.getLevel();
-
-                if (lightLevel == 0 && !playerStartTimes.containsKey(player.getUniqueId())) {
-                    long currentTime = System.currentTimeMillis();
-                    long roundedStartTime = (currentTime / 50) * 50;
-                    playerStartTimes.put(player.getUniqueId(), roundedStartTime);
-                    playerGhostProgress.put(player.getUniqueId(), 0);
-                    player.sendMessage("Course started!");
-                } else if (lightLevel == 15) {
-                    Long startTime = playerStartTimes.remove(player.getUniqueId());
-                    playerGhostProgress.remove(player.getUniqueId());
-                    notifiedPlayers.remove(player.getUniqueId());
-                    if (startTime != null) {
-                        long currentEndTime = System.currentTimeMillis();
-                        long roundedEndTime = (currentEndTime / 50) * 50;
-                        long timeTakenMillis = roundedEndTime - startTime;
-                        processResult(player, worldName, timeTakenMillis);
-                    }
-                }
+                lightLevel = ((Levelled) blockData).getLevel();
             }
+        }
+
+        double[] fromPos = {from.getX(), from.getY(), from.getZ()};
+        double[] toPos = {to.getX(), to.getY(), to.getZ()};
+        Plane startLine = startLines.get(worldName);
+        Plane finishLine = finishLines.get(worldName);
+
+        // Light block 0: the player is now tagged as racing. This only tags them; the clock does not
+        // start until they cross the start plane (or immediately, if this world has no planes set).
+        if (lightLevel == 0 && !playerStartTimes.containsKey(uuid)) {
+            long currentTime = System.currentTimeMillis();
+            long roundedStartTime = (currentTime / 50) * 50; // only used for ghost playback + timeout
+            playerStartTimes.put(uuid, roundedStartTime);
+            playerGhostProgress.put(uuid, 0);
+            raceClocks.put(uuid, new RaceClock(startLine != null && finishLine != null, fromPos, currentTick));
+            noPublicRun.remove(uuid);
+            if (requirePermissionForPublic && !player.hasPermission(PUBLIC_RESULTS_PERMISSION)) {
+                noPublicRun.add(uuid); // their run won't record a ghost or count publicly
+            }
+            player.sendMessage("Course started!");
+        }
+
+        // Track the player tick-by-tick while racing; this works out when each plane was crossed.
+        RaceClock clock = raceClocks.get(uuid);
+        if (clock != null) {
+            clock.sample(fromPos, toPos, currentTick, startLine, finishLine);
+        }
+
+        // Light block 15 always ends the run. The planes only decided the exact start/finish moments.
+        if (lightLevel == 15 && clock != null) {
+            // Decide before clearRace() wipes the tag-time flag
+            boolean publicRun = !requirePermissionForPublic
+                    || (!noPublicRun.contains(uuid) && player.hasPermission(PUBLIC_RESULTS_PERMISSION));
+            clearRace(uuid);
+            playerGhostProgress.remove(uuid);
+            notifiedPlayers.remove(uuid);
+
+            clock.finish(currentTick);
+            long micros = RaceTiming.ticksToMicros(clock.elapsedTicks());
+            if (roundResultToTick) {
+                micros = RaceTiming.floorToTick(micros);
+            }
+            micros = RaceTiming.truncate(micros, timeDigitsKept);
+
+            if (clock.usedLightBlockFallback()) {
+                getLogger().warning(player.getName() + "'s run in " + worldName + " didn't cross the start and/or finish plane "
+                        + "inside its area, so the light block touch was used for that end. Check /glidescoreboard showline.");
+            }
+            processResult(player, worldName, micros, publicRun);
         }
 
         Long startTime = playerStartTimes.get(player.getUniqueId());
@@ -853,7 +975,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             long elapsedTimeSeconds = (System.currentTimeMillis() - startTime) / 1000;
 
             if (elapsedTimeSeconds > stopTimerSeconds) {
-                playerStartTimes.remove(player.getUniqueId());
+                clearRace(player.getUniqueId());
                 playerGhostProgress.remove(player.getUniqueId());
                 playerGhostData.remove(player.getUniqueId());
                 notifiedPlayers.remove(player.getUniqueId());
@@ -862,9 +984,19 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         }
     }
 
+    /** Removes all race tracking for a player (tag time + timing clock). */
+    private void clearRace(UUID uuid) {
+        playerStartTimes.remove(uuid);
+        raceClocks.remove(uuid);
+        noPublicRun.remove(uuid);
+    }
+
     @EventHandler
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
+        if (updatePublicFlag(player)) {
+            onPublicFlagsChanged();
+        }
         String worldName = player.getWorld().getName();
 
         if (config.getStringList("worlds").contains(worldName) ||
@@ -876,7 +1008,10 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
-        playerStartTimes.remove(player.getUniqueId());
+        if (updatePublicFlag(player)) { // remember their final state for when they're offline
+            onPublicFlagsChanged();
+        }
+        clearRace(player.getUniqueId());
         playerGhostProgress.remove(player.getUniqueId());
         playerGhostData.remove(player.getUniqueId());
         notifiedPlayers.remove(player.getUniqueId());
@@ -889,7 +1024,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
     public void onPlayerChangedWorld(PlayerChangedWorldEvent event) {
         Player player = event.getPlayer();
         String newWorldName = player.getWorld().getName();
-        playerStartTimes.remove(player.getUniqueId());
+        clearRace(player.getUniqueId());
         playerGhostProgress.remove(player.getUniqueId());
         playerGhostData.remove(player.getUniqueId());
         notifiedPlayers.remove(player.getUniqueId());
@@ -960,6 +1095,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         objective.setDisplaySlot(DisplaySlot.SIDEBAR);
 
         List<Map.Entry<String, List<Long>>> sortedPlayers = worldScores.entrySet().stream()
+                .filter(entry -> isScoreVisible(entry.getKey()))
                 .sorted((a, b) -> Long.compare(
                         a.getValue().isEmpty() ? Long.MAX_VALUE : a.getValue().get(0),
                         b.getValue().isEmpty() ? Long.MAX_VALUE : b.getValue().get(0)
@@ -970,7 +1106,7 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
         int scoreValue = 7;
         for (Map.Entry<String, List<Long>> entry : sortedPlayers) {
             if (!entry.getValue().isEmpty()) {
-                String displayName = String.format("%.2f %s", entry.getValue().get(0) / 1000.0, entry.getKey());
+                String displayName = formatTime(entry.getValue().get(0)) + " " + entry.getKey();
                 Score scoreEntry = objective.getScore(displayName);
                 scoreEntry.setScore(scoreValue);
                 scoreValue--;
@@ -987,16 +1123,16 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             personalRecordsTitle.setScore(scoreValue--);
 
             for (Long score : playerScores) {
-                String personalScore = String.format("%.2f", score / 1000.0);
+                String personalScore = formatTime(score);
                 Score personalScoreEntry = objective.getScore(personalScore);
                 personalScoreEntry.setScore(scoreValue--);
             }
         }
 
-        Long startTime = playerStartTimes.get(player.getUniqueId());
-        if (startTime != null) {
-            long currentTimeMillis = System.currentTimeMillis() - startTime;
-            String timeDisplay = String.format(ChatColor.GREEN + "Current: %.1f", currentTimeMillis / 1000.0);
+        RaceClock liveClock = raceClocks.get(player.getUniqueId());
+        if (liveClock != null) {
+            // Stays at 0.0 until the start plane has actually been crossed
+            String timeDisplay = ChatColor.GREEN + "Current: " + RaceTiming.format(liveClock.liveMicros(currentTick), 1);
             Score currentTimeScore = objective.getScore(timeDisplay);
             currentTimeScore.setScore(8);
         } else {
@@ -1025,14 +1161,14 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             }
 
             Optional<Map.Entry<String, List<Long>>> topRecord = worldScores.entrySet().stream()
-                    .filter(entry -> !entry.getValue().isEmpty())
+                    .filter(entry -> !entry.getValue().isEmpty() && isScoreVisible(entry.getKey()))
                     .min(Comparator.comparingLong(entry -> entry.getValue().get(0)));
 
             if (topRecord.isPresent()) {
                 String worldName = world.replace("glide_", "").replace("_", " ");
-                String recordDisplay = String.format("%s: %.2f, %s",
+                String recordDisplay = String.format("%s: %s, %s",
                         worldName.substring(0, 1).toUpperCase() + worldName.substring(1),
-                        topRecord.get().getValue().get(0) / 1000.0,
+                        formatTime(topRecord.get().getValue().get(0)),
                         topRecord.get().getKey());
 
                 Score scoreEntry = objective.getScore(recordDisplay);
@@ -1061,12 +1197,387 @@ public class Glidescoreboard extends JavaPlugin implements Listener {
             return;
         }
 
-        playerStartTimes.remove(playerUUID);
+        clearRace(playerUUID);
         playerGhostProgress.remove(playerUUID);
         notifiedPlayers.remove(playerUUID);
         playerGhostData.remove(playerUUID);
 
         updateScoreboard(targetPlayer);
+    }
+
+    // -------------------------------------------------------------------------
+    // Public results permission (require_permission_for_public)
+    // -------------------------------------------------------------------------
+
+    /** Should this player's scores show on the per-map and lobby leaderboards? Always true if the option is off. */
+    private boolean isScoreVisible(String playerName) {
+        return !requirePermissionForPublic || !hiddenPlayers.contains(playerName);
+    }
+
+    /**
+     * Records whether the player currently has glide.publicresults.
+     * Bukkit can't check permissions of OFFLINE players, so the last known state is remembered and
+     * refreshed whenever the player is online (join, quit, and every 5 seconds).
+     * @return true if their state changed
+     */
+    private boolean updatePublicFlag(Player player) {
+        return player.hasPermission(PUBLIC_RESULTS_PERMISSION)
+                ? hiddenPlayers.remove(player.getName())
+                : hiddenPlayers.add(player.getName());
+    }
+
+    private void refreshPublicFlags() {
+        boolean changed = false;
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            changed |= updatePublicFlag(player);
+        }
+        if (changed) {
+            onPublicFlagsChanged();
+        }
+    }
+
+    private void onPublicFlagsChanged() {
+        saveHiddenPlayers();
+        if (requirePermissionForPublic && worldGhostLocations != null) {
+            // The ghost shown on each map may have belonged to someone who just lost/gained the permission
+            worldGhostLocations.clear();
+            loadAllGhostData();
+        }
+    }
+
+    private void loadHiddenPlayers() {
+        hiddenPlayers.clear();
+        if (publicFlagsFile != null && publicFlagsFile.exists()) {
+            hiddenPlayers.addAll(YamlConfiguration.loadConfiguration(publicFlagsFile).getStringList("hidden"));
+        }
+    }
+
+    private void saveHiddenPlayers() {
+        YamlConfiguration yaml = new YamlConfiguration();
+        yaml.set("hidden", new ArrayList<>(new TreeSet<>(hiddenPlayers)));
+        try {
+            yaml.save(publicFlagsFile);
+        } catch (IOException e) {
+            getLogger().warning("Failed to save publicresults.yml: " + e.getMessage());
+        }
+    }
+
+    /**
+     * The ghost to show on a map: normally the primary (record) ghost. With require_permission_for_public
+     * on, ghosts belonging to players without the permission are skipped, falling back to the newest
+     * history ghost whose owner is allowed.
+     */
+    private File findBestVisibleGhostFile(String worldName) {
+        File primary = findExistingPrimaryGhostFile(worldName);
+        if (!requirePermissionForPublic) {
+            return primary;
+        }
+        if (primary != null && isScoreVisible(ghostOwnerName(primary))) {
+            return primary;
+        }
+        for (int i = 1; i <= maxGhostHistory; i++) {
+            File history = findHistoryGhostFile(worldName, i);
+            if (history != null && isScoreVisible(ghostOwnerName(history))) {
+                return history;
+            }
+        }
+        return null;
+    }
+
+    /** "ghostdata_Steve.yml" / "ghostdata3_Steve.yml" -> "Steve" */
+    private String ghostOwnerName(File ghostFile) {
+        String name = ghostFile.getName();
+        int underscore = name.indexOf('_');
+        if (underscore < 0) {
+            return "";
+        }
+        return name.substring(underscore + 1, name.endsWith(".yml") ? name.length() - 4 : name.length());
+    }
+
+    // -------------------------------------------------------------------------
+    // Time formatting
+    // -------------------------------------------------------------------------
+
+    /** Formats a stored time (microseconds) using the configured number of displayed decimals. Rounds DOWN. */
+    private String formatTime(long micros) {
+        return RaceTiming.format(micros, timeDigitsDisplayed);
+    }
+
+    // -------------------------------------------------------------------------
+    // Start / finish lines
+    // -------------------------------------------------------------------------
+
+    private static final double LINE_TARGET_RANGE = 100.0;
+    private static final String[] AXIS_NAMES = {"X", "Y", "Z"};
+
+    private boolean requireAdminPlayer(CommandSender sender) {
+        if (!sender.hasPermission("glidescoreboard.admin")) {
+            sender.sendMessage(ChatColor.RED + "You don't have permission to use this command!");
+            return false;
+        }
+        if (!(sender instanceof Player)) {
+            sender.sendMessage(ChatColor.RED + "This command must be run in-game, looking at a block.");
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * /glidescoreboard startline | finishline
+     * Sets the line to the FACE of the block the admin is looking at. The side of that face the admin is
+     * standing on is the inside of the course.
+     */
+    private void handleSetLine(CommandSender sender, boolean isStart) {
+        if (!requireAdminPlayer(sender)) {
+            return;
+        }
+        Player player = (Player) sender;
+        String label = isStart ? "Start" : "Finish";
+
+        RayTraceResult hit = player.rayTraceBlocks(LINE_TARGET_RANGE, FluidCollisionMode.NEVER);
+        if (hit == null || hit.getHitBlock() == null || hit.getHitBlockFace() == null) {
+            player.sendMessage(ChatColor.RED + "Look at a block face (within " + (int) LINE_TARGET_RANGE
+                    + " blocks) from the INSIDE of the course, then run this again.");
+            return;
+        }
+
+        Block target = hit.getHitBlock();
+        BlockFace face = hit.getHitBlockFace();
+        String worldName = player.getWorld().getName();
+        Plane plane = Plane.fromBlockFace(worldName, target.getX(), target.getY(), target.getZ(),
+                face.getModX(), face.getModY(), face.getModZ(), lineHalfSize);
+
+        (isStart ? startLines : finishLines).put(worldName, plane);
+        saveLines();
+
+        player.sendMessage(ChatColor.GREEN + label + " line set on the " + face + " face of block ("
+                + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").");
+        player.sendMessage(ChatColor.GRAY + "Plane " + AXIS_NAMES[plane.axis] + " = " + plane.coord
+                + ", extends " + (int) lineHalfSize + " blocks each way from the block. Course side = "
+                + (plane.sign > 0 ? "+" : "-") + AXIS_NAMES[plane.axis] + " (the side you're standing on).");
+        player.sendMessage(ChatColor.GRAY + "Use /glidescoreboard showline to check it.");
+
+        if (!config.getStringList("worlds").contains(worldName)) {
+            player.sendMessage(ChatColor.YELLOW + "Note: '" + worldName + "' isn't enabled yet. Use /glidescoreboard add "
+                    + worldName + " for it to be timed.");
+        }
+        if (startLines.get(worldName) == null || finishLines.get(worldName) == null) {
+            player.sendMessage(ChatColor.YELLOW + "Set the " + (isStart ? "finish" : "start")
+                    + " line too. Until both exist, this world falls back to timing from light block 0 to 15.");
+        }
+    }
+
+    private static final double MAX_LINE_HALF_SIZE = 100.0;
+
+    /**
+     * /glidescoreboard size <start|finish> <size>
+     * Changes how far the start or finish line of the CURRENT world extends from the block it was set on
+     * (up/down and left/right). Each line and each world has its own size.
+     */
+    private void handleSetLineSize(CommandSender sender, String which, String sizeArg) {
+        if (!requireAdminPlayer(sender)) {
+            return;
+        }
+        Player player = (Player) sender;
+        if (which == null || sizeArg == null
+                || !(which.equalsIgnoreCase("start") || which.equalsIgnoreCase("finish"))) {
+            player.sendMessage(ChatColor.RED + "Usage: /glidescoreboard size <start|finish> <size>");
+            return;
+        }
+        boolean isStart = which.equalsIgnoreCase("start");
+
+        double size;
+        try {
+            size = Double.parseDouble(sizeArg);
+        } catch (NumberFormatException e) {
+            player.sendMessage(ChatColor.RED + "'" + sizeArg + "' isn't a number.");
+            return;
+        }
+        if (Double.isNaN(size) || Double.isInfinite(size) || size < 1.0 || size > MAX_LINE_HALF_SIZE) {
+            player.sendMessage(ChatColor.RED + "Size must be between 1 and " + (int) MAX_LINE_HALF_SIZE + " blocks.");
+            return;
+        }
+
+        String worldName = player.getWorld().getName();
+        Map<String, Plane> lines = isStart ? startLines : finishLines;
+        Plane old = lines.get(worldName);
+        if (old == null) {
+            player.sendMessage(ChatColor.RED + "No " + (isStart ? "start" : "finish") + " line is set in this world yet. Use /glidescoreboard "
+                    + (isStart ? "startline" : "finishline") + " first.");
+            return;
+        }
+
+        lines.put(worldName, new Plane(old.world, old.axis, old.coord, old.sign, old.center, size));
+        saveLines();
+        player.sendMessage(ChatColor.GREEN + (isStart ? "Start" : "Finish") + " line in '" + worldName + "' now extends "
+                + sizeArg + " blocks each way from its block. Use /glidescoreboard showline to check it.");
+    }
+
+    /**
+     * /glidescoreboard showline [start|finish]
+     * Draws particles over the plane(s) for this world so the admin can check them by eye.
+     * Start = green, finish = red, and a white arrow points toward the course side.
+     */
+    private void handleShowLine(CommandSender sender, String which) {
+        if (!requireAdminPlayer(sender)) {
+            return;
+        }
+        Player player = (Player) sender;
+        String worldName = player.getWorld().getName();
+
+        boolean wantStart = which == null || which.equalsIgnoreCase("start");
+        boolean wantFinish = which == null || which.equalsIgnoreCase("finish");
+        if (!wantStart && !wantFinish) {
+            player.sendMessage(ChatColor.RED + "Usage: /glidescoreboard showline [start|finish]");
+            return;
+        }
+
+        final Plane start = wantStart ? startLines.get(worldName) : null;
+        final Plane finish = wantFinish ? finishLines.get(worldName) : null;
+        if (start == null && finish == null) {
+            player.sendMessage(ChatColor.RED + "No line set in this world. Use /glidescoreboard startline and finishline first.");
+            return;
+        }
+
+        player.sendMessage(ChatColor.GREEN + "Showing " + (start != null ? "start (green)" : "")
+                + (start != null && finish != null ? " and " : "") + (finish != null ? "finish (red)" : "")
+                + " for " + showLineSeconds + "s. White arrow = the course side.");
+
+        final int totalRuns = Math.max(1, showLineSeconds * 2); // every 10 ticks
+        new BukkitRunnable() {
+            int runs = 0;
+
+            @Override
+            public void run() {
+                if (!player.isOnline() || runs++ >= totalRuns) {
+                    cancel();
+                    return;
+                }
+                if (start != null) {
+                    drawPlane(player, start, Color.LIME);
+                }
+                if (finish != null) {
+                    drawPlane(player, finish, Color.RED);
+                }
+            }
+        }.runTaskTimer(this, 0L, 10L);
+    }
+
+    /** Covers the plane's rectangle with a grid (1 block apart, wider for very big planes), a denser outline, and an arrow toward the course side. */
+    private void drawPlane(Player player, Plane plane, Color color) {
+        World world = Bukkit.getWorld(plane.world);
+        if (world == null || !world.equals(player.getWorld())) {
+            return;
+        }
+        Particle.DustOptions fill = new Particle.DustOptions(color, 1.0f);
+        Particle.DustOptions edge = new Particle.DustOptions(color, 1.6f);
+        Particle.DustOptions arrow = new Particle.DustOptions(Color.WHITE, 1.4f);
+
+        int u = (plane.axis + 1) % 3;
+        int v = (plane.axis + 2) % 3;
+        double h = plane.halfSize;
+        double[] p = new double[3];
+        p[plane.axis] = plane.coord;
+
+        // Grid covering the whole plane
+        double step = Math.max(1.0, h / 25.0);
+        for (double du = -h; du <= h + 1e-9; du += step) {
+            for (double dv = -h; dv <= h + 1e-9; dv += step) {
+                p[u] = plane.center[u] + du;
+                p[v] = plane.center[v] + dv;
+                spawnDust(player, p, fill);
+            }
+        }
+        // Outline of the rectangle
+        for (double d = -h; d <= h + 1e-9; d += 0.5) {
+            p[u] = plane.center[u] + d; p[v] = plane.center[v] - h; spawnDust(player, p, edge);
+            p[u] = plane.center[u] + d; p[v] = plane.center[v] + h; spawnDust(player, p, edge);
+            p[u] = plane.center[u] - h; p[v] = plane.center[v] + d; spawnDust(player, p, edge);
+            p[u] = plane.center[u] + h; p[v] = plane.center[v] + d; spawnDust(player, p, edge);
+        }
+        // Arrow from the middle of the plane pointing toward the course side
+        p[u] = plane.center[u];
+        p[v] = plane.center[v];
+        for (double d = 0; d <= 4.0; d += 0.25) {
+            p[plane.axis] = plane.coord + d * plane.sign;
+            spawnDust(player, p, arrow);
+        }
+    }
+
+    private void spawnDust(Player player, double[] p, Particle.DustOptions dust) {
+        Location l = player.getLocation();
+        double dx = p[0] - l.getX(), dy = p[1] - l.getY(), dz = p[2] - l.getZ();
+        if (dx * dx + dy * dy + dz * dz > 80.0 * 80.0) {
+            return; // only draw what the admin can actually see
+        }
+        player.spawnParticle(Particle.DUST, p[0], p[1], p[2], 1, 0, 0, 0, 0, dust, true);
+    }
+
+    // -------------------------------------------------------------------------
+    // Line persistence (lines.yml)
+    // -------------------------------------------------------------------------
+
+    private void loadLines() {
+        startLines.clear();
+        finishLines.clear();
+        if (linesFile == null || !linesFile.exists()) {
+            return;
+        }
+        YamlConfiguration yaml = YamlConfiguration.loadConfiguration(linesFile);
+        ConfigurationSection worlds = yaml.getConfigurationSection("worlds");
+        if (worlds == null) {
+            return;
+        }
+        for (String worldName : worlds.getKeys(false)) {
+            Plane start = readPlane(worlds.getConfigurationSection(worldName + ".start"), worldName);
+            Plane finish = readPlane(worlds.getConfigurationSection(worldName + ".finish"), worldName);
+            if (start != null) startLines.put(worldName, start);
+            if (finish != null) finishLines.put(worldName, finish);
+        }
+    }
+
+    private Plane readPlane(ConfigurationSection sec, String worldName) {
+        if (sec == null) {
+            return null;
+        }
+        int axis = sec.getInt("axis", -1);
+        if (axis < 0 || axis > 2) {
+            getLogger().warning("Ignoring invalid line in lines.yml for world " + worldName);
+            return null;
+        }
+        double[] center = {sec.getDouble("center_x"), sec.getDouble("center_y"), sec.getDouble("center_z")};
+        // Each line keeps its own size (see /glidescoreboard size). line_half_size is only the default
+        // for lines that don't have one saved.
+        return new Plane(worldName, axis, sec.getDouble("coord"), sec.getInt("sign", 1), center,
+                sec.getDouble("half_size", lineHalfSize));
+    }
+
+    private void saveLines() {
+        YamlConfiguration yaml = new YamlConfiguration();
+        Set<String> names = new TreeSet<>(startLines.keySet());
+        names.addAll(finishLines.keySet());
+        for (String worldName : names) {
+            writePlane(yaml, "worlds." + worldName + ".start", startLines.get(worldName));
+            writePlane(yaml, "worlds." + worldName + ".finish", finishLines.get(worldName));
+        }
+        try {
+            yaml.save(linesFile);
+        } catch (IOException e) {
+            getLogger().warning("Failed to save lines.yml: " + e.getMessage());
+        }
+    }
+
+    private void writePlane(YamlConfiguration yaml, String path, Plane plane) {
+        if (plane == null) {
+            return;
+        }
+        yaml.set(path + ".axis", plane.axis);
+        yaml.set(path + ".coord", plane.coord);
+        yaml.set(path + ".sign", plane.sign);
+        yaml.set(path + ".center_x", plane.center[0]);
+        yaml.set(path + ".center_y", plane.center[1]);
+        yaml.set(path + ".center_z", plane.center[2]);
+        yaml.set(path + ".half_size", plane.halfSize);
     }
 
     // -------------------------------------------------------------------------
